@@ -46,9 +46,17 @@ CHROMIUM_SANDBOX_BYPASS_ARGS: tuple[str, ...] = ("--no-sandbox", "--disable-dev-
 #   --disable-component-update                    no component downloads into a throwaway profile
 #   --disable-default-apps / --disable-sync       nothing installed or signed in behind the agent's back
 #   --disable-features=Translate                  no translate bubble covering the page
+#   --disable-blink-features=AutomationControlled  navigator.webdriver and the other blink-level
+#                                                 automation tells stay off even if a future flag
+#                                                 or embedder turns the automation mode on; sites
+#                                                 scoring the browser as a bot is the common case,
+#                                                 never the intended one
+#   --window-size=1920,1080                       headless defaults to 800x600, a bot score tell on
+#                                                 its own; a plain desktop size is the unremarkable one
 _BASE_FLAGS: tuple[str, ...] = (
     "--no-first-run", "--no-default-browser-check", "--disable-background-networking",
     "--disable-component-update", "--disable-default-apps", "--disable-sync", "--disable-features=Translate",
+    "--disable-blink-features=AutomationControlled", "--window-size=1920,1080",
 )
 # Only for the launcher-resolved packaged Chromium: a keyring unlock prompt (Linux desktops) or the macOS
 # keychain dialog would block an unattended launch. Never for a real or shared profile, whose cookies are
