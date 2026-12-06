@@ -91,8 +91,31 @@ def file_cache_version(path: str | Path, st: os.stat_result | None = None, *,
     (:func:`_file_digest`)."""
     sig = file_signature(Path(path).stat() if st is None else st)
     if always_digest:
-        return (*sig, _file_digest(path))
+        return (*sig, _settled_file_digest(path, sig))
     return (*sig, racy_content_digest(path, sig))
+
+
+# Digests of files whose signature had settled when they were hashed. A settled signature is the
+# same trust ``racy_content_digest`` already gives a file (it returns "" for one); keeping the digest
+# lets ``always_digest`` callers (the per-turn skills manifest hashes every SKILL.md) skip re-reading
+# unchanged files while still returning a stable digest for stored comparisons.
+_SETTLED_DIGESTS: dict[tuple[str, tuple[int, int, int, int]], str] = {}
+_SETTLED_DIGESTS_MAX = 4096
+
+
+def _settled_file_digest(path: str | Path, sig: tuple[int, int, int, int]) -> str:
+    if mtime_is_racy(max(sig[0], sig[3])):
+        return _file_digest(path)
+    key = (str(path), sig)
+    digest = _SETTLED_DIGESTS.get(key)
+    if digest is None:
+        digest = _file_digest(path)
+        if digest.startswith("<"):  # an unreadable file is retried on the next call, never remembered
+            return digest
+        if len(_SETTLED_DIGESTS) >= _SETTLED_DIGESTS_MAX:
+            _SETTLED_DIGESTS.clear()
+        _SETTLED_DIGESTS[key] = digest
+    return digest
 
 
 def preserve_file_mode(path: Path) -> int | None:
