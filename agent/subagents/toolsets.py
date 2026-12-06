@@ -7,6 +7,7 @@ from typing import List, Optional
 
 from tools.toolsets import RETIRED_CORE_BUNDLES, TOOLSETS, get_toolset, resolve_toolset
 from agent.subagents.config import _get_inherit_mcp_toolsets
+from agent.subagents.provenance import child_disabled_toolsets as provenance_disabled_toolsets
 
 logger = logging.getLogger("agent.subagents.spawn")  # log-record parity with the origin module
 
@@ -126,6 +127,7 @@ def _resolve_child_toolsets(
         if "delegation" not in child_toolsets:
             child_toolsets.append("delegation")
     child_disabled_toolsets = list(
-        dict.fromkeys(inherited_disabled + _blocked_toolsets_for_role(effective_role) + ["kanban"])
+        dict.fromkeys(inherited_disabled + _blocked_toolsets_for_role(effective_role) + ["kanban"]
+                      + provenance_disabled_toolsets())
     )
     return child_toolsets, child_disabled_toolsets
