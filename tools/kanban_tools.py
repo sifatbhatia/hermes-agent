@@ -11,6 +11,7 @@ import functools
 import json
 import logging
 import os
+import threading
 import time
 from contextlib import ExitStack, contextmanager
 from typing import Any, Callable, Optional
@@ -33,12 +34,19 @@ logger = logging.getLogger(__name__)
 
 # --- Gating ---
 
-def _profile_has_kanban_toolset() -> bool:
-    from tools.kanban_toolset_context import kanban_toolset_requested
+# The scan below expands every platform's composite toolset, which probes credential
+# stores under file locks — measured as the dominant cost of a gateway session resume,
+# where tool lists are re-assembled per session. The answer moves only with a config
+# edit or a credential login/logout, so it is cached per profile for 30 s — the TTL
+# the registry already uses for external-state check_fns — and keyed on the check_fn
+# epoch so an explicit reconfiguration drops it at once. The context-dependent halves
+# of the gate (delegation context, worker env) stay uncached in ``_visible``.
+_KANBAN_TOOLSET_SCAN_TTL = 30.0
+_kanban_toolset_scan_cache: dict[tuple, tuple[float, bool]] = {}
+_kanban_toolset_scan_lock = threading.Lock()
 
-    requested = kanban_toolset_requested()
-    if requested:
-        return True
+
+def _scan_profile_kanban_toolset(requested: Optional[bool]) -> bool:
     try:
         config = load_config()
         # Preserve the legacy profile-wide opt-in for callers using bundles.
@@ -58,6 +66,32 @@ def _profile_has_kanban_toolset() -> bool:
         )
     except Exception:
         return False
+
+
+def _profile_has_kanban_toolset() -> bool:
+    from tools.kanban_toolset_context import kanban_toolset_requested
+
+    requested = kanban_toolset_requested()
+    if requested:
+        return True
+    from tools.registry import CHECK_FN_CACHE_BYPASS, check_fn_cache_epoch, check_fn_cache_scope
+
+    scope = check_fn_cache_scope()
+    if scope == CHECK_FN_CACHE_BYPASS:
+        # Profile identity unresolvable: fail closed like the registry, never alias profiles.
+        return _scan_profile_kanban_toolset(requested)
+    key = (scope, requested, check_fn_cache_epoch())
+    now = time.monotonic()
+    with _kanban_toolset_scan_lock:
+        hit = _kanban_toolset_scan_cache.get(key)
+        if hit is not None and hit[0] > now:
+            return hit[1]
+    value = _scan_profile_kanban_toolset(requested)
+    with _kanban_toolset_scan_lock:
+        for dead in [k for k, (expiry, _) in _kanban_toolset_scan_cache.items() if expiry <= now]:
+            del _kanban_toolset_scan_cache[dead]
+        _kanban_toolset_scan_cache[key] = (now + _KANBAN_TOOLSET_SCAN_TTL, value)
+    return value
 
 
 def _delegation_ctx(predicate: str, default: bool) -> bool:

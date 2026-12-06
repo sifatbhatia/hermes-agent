@@ -845,6 +845,39 @@ def is_mcp_tool_parallel_safe(tool_name: str) -> bool:
         return bool(server_name and _server_key(server_name) in _core._parallel_safe_servers)
 
 
+# Display-path cache for the configured-server load. ``_load_mcp_config`` re-parses the profile's
+# .env, re-interpolates and re-validates every server entry on each call, and a gateway session
+# resume asks for it once per session. The answer moves only with a config.yaml/.env edit or an
+# MCP management action (the handlers bump the check_fn epoch on change), so the registry's 30 s
+# probe TTL bounds the staleness of the DISPLAYED list — runtime state (connected, error, tools)
+# is merged fresh in ``get_mcp_status`` regardless. Only this display path is cached: connect,
+# spawn and reconcile read the config fresh every time.
+_MCP_CONFIG_DISPLAY_TTL = 30.0
+_mcp_config_display_cache: dict[tuple, tuple[float, dict]] = {}
+_mcp_config_display_lock = threading.Lock()
+
+
+def _load_mcp_config_for_display() -> dict:
+    """``_load_mcp_config`` under the owner scope, cached per owner home for ``_MCP_CONFIG_DISPLAY_TTL``."""
+    from hermes_constants import hermes_home_key
+    from tools.registry import check_fn_cache_epoch
+
+    with _owner_secret_scope():
+        home = _owner_scope_home()
+        key = ((hermes_home_key(home) if home is not None else hermes_home_key()), check_fn_cache_epoch())
+        now = time.monotonic()
+        with _mcp_config_display_lock:
+            hit = _mcp_config_display_cache.get(key)
+            if hit is not None and hit[0] > now:
+                return dict(hit[1])
+        value = _config._load_mcp_config()
+        with _mcp_config_display_lock:
+            for dead in [k for k, (expiry, _) in _mcp_config_display_cache.items() if expiry <= now]:
+                del _mcp_config_display_cache[dead]
+            _mcp_config_display_cache[key] = (now + _MCP_CONFIG_DISPLAY_TTL, value)
+        return dict(value)
+
+
 def get_mcp_status(configured: Optional[dict[str, dict]] = None, *, include_runtime: bool = True) -> list[dict]:
     """Per-server status dicts for banner/TUI: name, transport, tools, connected, disabled,
     status (connected / disabled / connecting / failed / lazy / configured) and error for failed.
@@ -854,8 +887,7 @@ def get_mcp_status(configured: Optional[dict[str, dict]] = None, *, include_runt
     cache): its tools are callable and the process starts on first use. Reporting it as
     ``configured`` (never registered) misreads a working setup (#111717)."""
     if configured is None:
-        with _owner_secret_scope():
-            configured = _config._load_mcp_config()
+        configured = _load_mcp_config_for_display()
     else:
         configured = dict(configured)
     if not configured:
