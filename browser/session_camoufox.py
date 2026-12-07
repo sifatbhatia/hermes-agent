@@ -344,6 +344,13 @@ class CamoufoxDriver(BrowserDriver):
         with self._dialogs_lock:
             return [entry["info"] for entry in self._pending_dialogs.values()]
 
+    def current_target_id(self) -> Optional[str]:
+        """The attached target id, or None. Cheap probe BYPASSING the command queue — a cross-thread
+        read of one object reference (atomic under the GIL), which can at worst be momentarily
+        stale; the vault's ``has_page``/pin probes use it where a marshalled read could wedge
+        behind a dialog-blocked queue."""
+        return self._current
+
     def respond_to_dialog(self, dialog_id: str, *, accept: bool, prompt_text: Optional[str] = None) -> None:
         """Answer a parked dialog. Bypasses the command queue for the same reason as
         ``pending_dialogs`` — the actual accept/dismiss is applied by the parked handler on the

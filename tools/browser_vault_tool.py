@@ -120,10 +120,17 @@ _TYPE_PER_KEY_DELAY_S = 0.06
 def _page_backend(task_id: str):
     """The page this operation runs on when it is not the task's CDP session: the Desktop in-app browser
     page pinned for a ``target='preview'`` operation, else the plugin browser holding this task's live page
-    (e.g. Camofox), else None."""
+    (e.g. Camofox), else the Camoufox driver the task last drove through ``browser_exec``, else None."""
     from agent.browser_page_registry import backend_for_task
     from tools.browser_vault_preview import active_page
-    return active_page() or backend_for_task(task_id)
+    page = active_page() or backend_for_task(task_id)
+    if page is not None:
+        return page
+    try:
+        from browser.camoufox_page_backend import camoufox_page_backend_for_task
+        return camoufox_page_backend_for_task(task_id)
+    except Exception:  # health: allow BLE001 -- a probing failure means "no page here"
+        return None
 
 
 def _page_eval(backend: Any, task_id: str, expression: str, *, secret: bool) -> dict[str, Any]:
@@ -899,6 +906,10 @@ def _trusted_typing_fill(supervisor: Any, task_id: str, type_fills: list[dict[st
     # next keystroke is refused rather than typed into a page the focus check never looked at.
     pin = _fill_pin.get()
     pinned = pin.session if pin is not None else None
+    if not pinned and pin is not None and pin.page is not None and callable(getattr(pin.page, "pin_token", None)):
+        # A driver-backed page (Camoufox) pins by target id instead of a CDP session: the target
+        # current at fill start is the page the inspection stamped (the eval channel is pinned).
+        pinned = pin.page.pin_token()
     if not pinned:
         return _abort("fill_unverified", "The browser has no attached page to type into; nothing was written.")
 
@@ -1045,6 +1056,11 @@ def _typing_channel(task_id: str) -> tuple[Any, Any, Any]:
     if moved is not None:  # the JS path's first script reports the refusal
         return None, None, None
     if page_backend is not None:
+        # A page backend with real trusted input (the Camoufox driver) types like the supervisor:
+        # it goes in the supervisor slot because its insert_text speaks the same session-pinned
+        # contract. Plugin/preview backends without it stay on the JS path as before.
+        if callable(getattr(page_backend, "insert_text", None)) and callable(getattr(page_backend, "pin_token", None)):
+            return page_backend, page_backend.insert_text, page_backend
         return None, None, page_backend
     try:
         supervisor = _ensure_supervisor(task_id)
@@ -1223,7 +1239,8 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
     supervisor, insert_text, page_backend = _typing_channel(effective_task_id)
     # The trusted path types into the SUPERVISOR's page: only use it when that page is the page the
     # inspection stamped (no plugin page backend in front of it).
-    trusted = (bool(callable(insert_text)) and page_backend is None
+    trusted = (bool(callable(insert_text))
+               and (page_backend is None or page_backend is supervisor)
                and _eval_js(effective_task_id, _FRAME_PROBE).get("result") is not True)
     # Only a login's identifier is typed: Input.insertText lands wherever focus is when the browser
     # processes it, and a frame inside a closed shadow root (which no page script can see) can take
