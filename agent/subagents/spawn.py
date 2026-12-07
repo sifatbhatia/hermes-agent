@@ -25,6 +25,8 @@ logger = logging.getLogger(__name__)
 # ones callers reach as ``agent.subagents.spawn.<name>``, are imported here. Config readers are patched in their owner,
 # ``agent.subagents.config``. Mutable flag globals live only in their owning module.
 from agent.subagents import config as delegate_tool_config
+from agent.subagents.provenance import attach_report as attach_provenance_report
+from agent.subagents.provenance import review_tasks as review_provenance
 from agent.subagents.child_run import (
     _ChildRun, _attach_child, _build_child_goal_message, _close_child, _detach_child, _build_result_entry, _dump_subagent_timeout_diagnostic, _fabricated_entry,
     _lease_child_credential, _merge_late_steer, _register_child, _reserve_child_transcript, _Heartbeat, _validate_child_output_schema,
@@ -668,6 +670,13 @@ def delegate_task(
         task_schemas, err = _coerce_task_schemas(task_list, output_schema)
     if not err:
         task_images, err = _coerce_task_images(task_list, images)
+    provenance_report = None
+    if not err:
+        # Before any child exists: a brief repeating what the child is not entitled to is reported, withheld
+        # or refused (delegation.provenance).
+        provenance_report = review_provenance(parent_agent, task_list, cfg)
+        if provenance_report and provenance_report.get("refused"):
+            err = provenance_report["message"]
     if not err:
         # One route per task from the active delegation provider (delegation.backend), or from credentials_cfg
         # (internal callers only, e.g. /review → auxiliary.review: a per-call routing owner shaped like the
@@ -727,4 +736,4 @@ def delegate_task(
         live_deleg_id, live_writers, live_paths, *origin, overall_start,
         live_home=_live_home, refused=refused,
     )
-    return _run_batch(batch, background)
+    return attach_provenance_report(_run_batch(batch, background), provenance_report)

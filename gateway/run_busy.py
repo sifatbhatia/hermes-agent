@@ -1080,7 +1080,7 @@ class GatewayBusySessionMixin:
     _IDLE_COMMANDS = (
         "topic", "whoami", "platforms", "stop", "reasoning", "memory", "skills", "fast",
         "approvals", "model", "personality", "suggestions", "save", "retry",
-        "sethome", "compress", "usage", "billing", "insights", "reload",
+        "sethome", "compress", "usage", "billing", "insights", "reload", "refresh",
         "bundles", "debug", "title", "resume", "branch", "rollback", "diff", "goal",
         "loop", "refine", "review", "voice", "curator",
     )

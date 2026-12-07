@@ -505,10 +505,24 @@ def get_profiles_sessions(
     errors: list[dict[str, str]] = []
     now = time.time()
     for name, home in targets:
-        def _read(store, name=name, home=home):
-            include_subagents, exclude = subagent_listing_scope(
-                home, source=filters["source"], sources=filters["sources"],
-                exclude_sources=filters["exclude_sources"])
+        include_subagents, exclude = subagent_listing_scope(
+            home, source=filters["source"], sources=filters["sources"],
+            exclude_sources=filters["exclude_sources"])
+        # Desktop polls this endpoint; an unchanged state.db (+ WAL) answers from memory
+        # instead of reopening every profile's store, as the sidebar scan already does.
+        db_path = _profile_state_db(home)
+        cache_key = None
+        if db_path is not None and db_path.exists():
+            cache_key = (str(db_path), _sidebar_db_fingerprint(db_path), "profiles.sessions", per_profile,
+                         order, full, repr(sorted(filters.items())), include_subagents,
+                         tuple(exclude or ()))
+            cached = _sidebar_profile_cache_get(cache_key)
+            if cached is not None:
+                rows, totals[name] = cached
+                merged.extend(_tag_rows(rows, name, now))
+                continue
+
+        def _read(store, name=name, include_subagents=include_subagents, exclude=exclude, cache_key=cache_key):
             scoped = {**filters, "exclude_sources": exclude, "include_subagents": include_subagents}
             rows = _session_rows(
                 store, limit=per_profile, offset=0, order_by_last_active=order == "recent",
@@ -519,6 +533,8 @@ def get_profiles_sessions(
                 sources=tuple(sources_in) or None, exclude_sources=tuple(exclude or ()),
                 min_message_count=filters["min_message_count"], include_archived=filters["include_archived"],
                 archived_only=filters["archived_only"], exclude_children=True, include_subagents=include_subagents))
+            if cache_key is not None:
+                _sidebar_profile_cache_put(cache_key, (rows, totals[name]))
             merged.extend(_tag_rows(rows, name, now))
         _read_profile_db(name, home, errors, _read)
 

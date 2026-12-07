@@ -291,6 +291,8 @@ COMMAND_REGISTRY: list[CommandDef] = [
                busy_policy="dispatch", desktop="advanced"),
     CommandDef("reload", "Reload .env (terminal), MCP servers (mcp) or the skills list (skills)", "Tools & Skills",
                args_hint="[mcp|skills]", subcommands=("mcp", "skills"), desktop="advanced"),
+    CommandDef("refresh", "Reload this chat in place: current prompt, skills and MCP tools", "Session",
+               gateway_only=True, desktop="messaging"),
     CommandDef("browser", "Connect browser tools to your live Chromium-family browser via CDP", "Tools & Skills",
                cli_only=True, args_hint="[connect|disconnect|status]",
                subcommands=("connect", "disconnect", "status")),

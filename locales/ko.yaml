@@ -318,6 +318,15 @@ gateway:
     none_connected: "연결된 MCP 서버가 없습니다."
     tools_available: "\n🔧 {servers}개 서버에서 {tools}개 도구 사용 가능"
     failed: "❌ MCP 재로드 실패: {error}"
+  refresh:
+    no_session: "No active session here yet. Send a message first, then use /refresh."
+    confirm_prompt: "Refresh this chat without starting a new session? This reloads the current prompt, skills and MCP tools. MCP reload rebuilds the tool set and invalidates the provider prompt cache."
+    cancelled: "Refresh cancelled."
+    done: "🔄 Refreshed session {session_id} (prompt epoch {epoch}).
+
+{skills}
+
+{mcp}"
   reload_skills:
     header: "🔄 **스킬이 재로드되었습니다**\n"
     no_new: "새로운 스킬이 감지되지 않았습니다."

@@ -318,6 +318,15 @@ gateway:
     none_connected: "لا توجد خوادم MCP متصلة."
     tools_available: "\n🔧 {tools} أداة متاحة من {servers} خادم"
     failed: "❌ فشلت إعادة تحميل MCP: {error}"
+  refresh:
+    no_session: "No active session here yet. Send a message first, then use /refresh."
+    confirm_prompt: "Refresh this chat without starting a new session? This reloads the current prompt, skills and MCP tools. MCP reload rebuilds the tool set and invalidates the provider prompt cache."
+    cancelled: "Refresh cancelled."
+    done: "🔄 Refreshed session {session_id} (prompt epoch {epoch}).
+
+{skills}
+
+{mcp}"
   reload_skills:
     header: "🔄 **أُعيد تحميل المهارات**\n"
     no_new: "لم تُكتشف مهارات جديدة."

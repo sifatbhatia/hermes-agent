@@ -844,3 +844,44 @@ def test_shutdown_watchdog_drains_through_the_shared_bounded_drain(monkeypatch):
     watchdog.arm_shutdown_watchdog(0.01, exit_code=7)
     assert done.wait(timeout=5.0)
     assert calls == ["drain:1.0", "mark", "exit:7"]
+
+
+class _LateLoop:
+    """A loop that runs every callback, just slower than the probe timeout (CPU starvation)."""
+
+    def __init__(self, delay: float):
+        self.delay = delay
+
+    def call_soon_threadsafe(self, callback, *args):
+        threading.Timer(self.delay, callback, args).start()
+
+
+def test_loop_liveness_watchdog_spares_a_loop_that_answers_late():
+    # Every probe misses its 20 ms timeout but is answered before the next round: slow, not wedged.
+    exits = []
+    with patch("gateway.shutdown_watchdog._hard_exit", side_effect=exits.append), \
+            patch("gateway.shutdown_watchdog._run_liveness_forensics", return_value=True):
+        handle = start_loop_liveness_watchdog(
+            _LateLoop(0.05), probe_interval=0.1, probe_timeout=0.02, max_strikes=2)
+        time.sleep(1.0)
+        handle.stop()
+        handle.join(timeout=2.0)
+    assert exits == []
+
+
+def test_loop_liveness_watchdog_still_kills_a_wedged_loop():
+    exits, ref, ready = [], {}, threading.Event()
+
+    def exit_and_stop(code: int) -> None:
+        assert ready.wait(timeout=2.0)
+        exits.append(code)
+        ref["handle"].stop()
+
+    wedged = MagicMock(spec=asyncio.AbstractEventLoop)  # schedules nothing: no probe is ever answered
+    with patch("gateway.shutdown_watchdog._hard_exit", side_effect=exit_and_stop), \
+            patch("gateway.shutdown_watchdog._run_liveness_forensics", return_value=True):
+        ref["handle"] = handle = start_loop_liveness_watchdog(
+            wedged, probe_interval=0.05, probe_timeout=0.02, max_strikes=2)
+        ready.set()
+        handle.join(timeout=5.0)
+    assert len(exits) == 1

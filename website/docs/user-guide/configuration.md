@@ -3345,6 +3345,9 @@ delegation:
   #       sort: throughput
   max_iterations: null                      # Tool-calling turns per child; null = unlimited (default), same values as agent.max_turns, a positive int caps.
   max_concurrent_children: 10               # Parallel children per batch and concurrent background units (floor 1, no ceiling).
+  provenance:                               # What a subagent's brief may repeat from sources it is not entitled to. See Subagent Delegation → Brief provenance.
+    mode: warn                              # off | warn (log + report, brief unchanged) | withhold (replace passages with [withheld: ...]) | block (refuse the hand-off)
+    sources: [secret, other_chat, memory, private_file]  # Sources children are NOT entitled to; withhold/block also drop session_search when other_chat is listed.
   prefix_stagger_seconds: 0                 # Prompt-cache warm-up for batches: siblings start when the first child's response starts streaming; N (max 60) only caps that wait, it is not a fixed stagger. 0 = off.
   worktree_isolation: false                 # Give each child its own git worktree branched from HEAD (local backend + git repos only; inspired by Muse Code). See Subagent Delegation → Worktree Isolation.
   max_spawn_depth: 1                        # Delegation tree depth cap (floor 1, no ceiling). 1 = flat (default): parent spawns leaves that cannot delegate. 2 = orchestrator children can spawn leaf grandchildren. 3 = three levels.

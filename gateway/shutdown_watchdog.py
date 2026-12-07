@@ -119,6 +119,9 @@ def start_loop_liveness_watchdog(
 
     def _watchdog() -> None:
         strikes = 0
+        # Probes that missed their timeout. One answered since means the loop is slow (CPU starvation, a heavy
+        # boot on a saturated machine), not wedged: a wedged loop answers none, so only it reaches max_strikes.
+        late: list[threading.Event] = []
         while not stop_event.wait(timeout=probe_interval):
             probe_event = threading.Event()
             try:
@@ -137,9 +140,16 @@ def start_loop_liveness_watchdog(
                 return
             if probe_event.is_set():
                 strikes = 0
+                late.clear()
                 continue
             if stop_event.is_set():  # re-checked before each irreversible step: a late stop() wins
                 return
+            if any(earlier.is_set() for earlier in late):
+                logger.warning("Gateway event loop is answering liveness probes late (slow, not wedged); "
+                               "not counting it towards a restart")
+                strikes = 0
+                late.clear()
+            late.append(probe_event)
             strikes += 1
             if strikes < max_strikes:
                 continue

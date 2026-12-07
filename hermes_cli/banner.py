@@ -6,6 +6,7 @@ import re
 import shutil
 import sys
 import threading
+import time
 from pathlib import Path
 from hermes_cli import source_check
 # Historical updater import (tests/compat/old_updater_surface.json). In-tree callers use the owner.
@@ -102,7 +103,22 @@ _available_skills_cache: Optional[tuple] = None
 _git_banner_state_cache: Optional[tuple] = None
 _latest_release_cache: Optional[tuple] = None
 
+# Per-profile scan results for routed homes. ``_memo`` is launch-home-only by design, so a multiplex
+# gateway re-walked every profile's skills tree on EVERY session inventory — the dominant stat cost
+# of a resume on Windows. Keyed by ``hermes_home_key()`` so profiles never alias; TTL-bounded so a
+# skill installed by hand shows within a minute even when nothing calls the explicit reset.
+_available_skills_by_home: dict[str, tuple[float, dict]] = {}
+_AVAILABLE_SKILLS_HOME_TTL = 60.0
+
 _UNCACHED = object()  # compute() result that must not be memoized
+
+
+def reset_available_skills_caches() -> None:
+    """Drop every cached skills scan — the launch-home memo and all per-profile TTL entries.
+    ``clear_skills_cache()`` calls here so an explicit reload never waits out the TTL."""
+    global _available_skills_cache
+    _available_skills_cache = None
+    _available_skills_by_home.clear()
 
 
 def _memo(cache_name: str, compute):
@@ -140,6 +156,20 @@ def get_available_skills() -> dict[str, list[str]]:
         for skill in all_skills:
             skills_by_category.setdefault(skill.get("category") or "general", []).append(skill["name"])
         return skills_by_category
+    from hermes_constants import get_hermes_home_override, hermes_home_key
+    if get_hermes_home_override() is not None:
+        # Routed profile: the launch-home memo would alias every profile to one answer, which is
+        # why ``_memo`` bypasses it — key the scan on the bound home instead of recomputing.
+        key = hermes_home_key()
+        now = time.monotonic()
+        hit = _available_skills_by_home.get(key)
+        if hit is not None and hit[0] > now:
+            return hit[1]
+        value = _compute()
+        if value is _UNCACHED:
+            return {}
+        _available_skills_by_home[key] = (now + _AVAILABLE_SKILLS_HOME_TTL, value)
+        return value
     result = _memo("_available_skills_cache", _compute)
     return {} if result is _UNCACHED else result
 

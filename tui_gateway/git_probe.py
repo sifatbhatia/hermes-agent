@@ -34,8 +34,33 @@ def run_git(cwd: str, *args: str) -> str:
     return bounded_git_probe(["git", "-C", cwd, *args], timeout=_GIT_TIMEOUT)
 
 
+# Branch answers feed banner/sidebar rows, so a few seconds of staleness is invisible — while
+# probing uncached spawns one ``git`` (two on a detached HEAD) per session resume, per sidebar
+# open, per cwd row. Positives expire fast enough that a ``git checkout`` shows within seconds;
+# negatives get the longer TTL the root cache already gives "not a repo" cwds.
+_BRANCH_POS_TTL = 10.0
+_branch_cache: dict[str, tuple[float, str]] = {}
+_branch_cache_lock = threading.Lock()
+
+
 def branch(cwd: str) -> str:
-    return run_git(cwd, "branch", "--show-current") or run_git(cwd, "rev-parse", "--short", "HEAD")
+    if not cwd:
+        return ""
+    now = time.monotonic()
+    with _branch_cache_lock:
+        hit = _branch_cache.get(cwd)
+        if hit is not None and hit[0] > now:
+            return hit[1]
+    value = run_git(cwd, "branch", "--show-current") or run_git(cwd, "rev-parse", "--short", "HEAD")
+    with _branch_cache_lock:
+        if len(_branch_cache) > 512:  # sessions accumulate cwds; drop the stale half, not the map
+            for key in [k for k, (expiry, _) in _branch_cache.items() if expiry <= now]:
+                del _branch_cache[key]
+            if len(_branch_cache) > 512:
+                _branch_cache.clear()
+        ttl = _BRANCH_POS_TTL if value else _NEG_TTL
+        _branch_cache[cwd] = (now + ttl, value)
+    return value
 
 
 class _RootCache:

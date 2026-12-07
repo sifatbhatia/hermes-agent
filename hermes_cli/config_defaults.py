@@ -1319,6 +1319,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "reasoning_effort": "",
         # Max parallel children per batch AND concurrent background units (async beyond it runs sync). Floor 1.
         "max_concurrent_children": 10,
+        # What a subagent's brief may repeat from sources it is not entitled to (agent/subagents/provenance.py).
+        # mode: off | warn (log + report, brief unchanged) | withhold (replace with [withheld: ...]) | block.
+        # sources: what children are NOT entitled to; withhold/block also drop session_search for other_chat.
+        "provenance": {"mode": "warn", "sources": ["secret", "other_chat", "memory", "private_file"]},
         "prefix_stagger_seconds": 0,  # max s siblings wait for the 1st child's 1st chunk (not a stagger); 0 = off
         # Background fan-outs return as ONE message when the whole call finishes. true = each task
         # (or `group`) returns on its own as it finishes — more new turns for the orchestrator.

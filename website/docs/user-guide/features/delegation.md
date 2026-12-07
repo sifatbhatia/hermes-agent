@@ -394,6 +394,24 @@ Certain tools are blocked for subagents even when the parent has them:
 
 Both roles retain `execute_code` (programmatic tool calling) so children can batch mechanical work.
 
+### Brief provenance (`delegation.provenance`)
+
+A subagent sees only the brief its parent writes, but the parent may have read things the child is not entitled to and repeated them in that brief. Hermes records what the parent reads from four sources: **other chats** (`session_search` results), **memory** (`MEMORY.md` / `USER.md`), **private files** (a `read_file` from the Hermes home, or from outside the task's workspace when it has one) and **secrets** (anything the redactor masks, including registered vault values). Before any child is built, every task's `goal` and `context` is traced back to those sources by text overlap: a run of eight words that also appears in a recorded source counts as that source. It is the text-level form of provenance-routed hand-off (as in ProvKV), which follows the sender's attention instead.
+
+```yaml
+delegation:
+  provenance:
+    mode: warn        # off | warn | withhold | block
+    sources: [secret, other_chat, memory, private_file]
+```
+
+- `warn` (default): the brief is sent unchanged. The crossing is logged and the `delegate_task` result carries a `provenance` entry naming each task and how many passages came from which source.
+- `withhold`: those passages become `[withheld: other chat]` (and so on) and secrets are masked before the child sees the brief. A child not entitled to other chats also loses `session_search`.
+- `block`: the whole call is refused with a tool error naming the sources, so the parent can rewrite the brief. `session_search` is dropped as in `withhold`.
+- `sources` lists what children are NOT entitled to; remove one to let it through.
+
+Limits: the trace catches repeated text, not paraphrase. A child keeps the parent's terminal and file tools, so a file it can open itself is not hidden from it; provenance governs what the parent hands over.
+
 ## Max Iterations
 
 Subagents have **no iteration limit by default**, exactly like the main agent's `agent.max_turns`: a child runs until its task is done. A finite default (250, 50 before that) cut long delegated work off mid-task. A child that stops making progress is still caught by the [inactivity guards](#child-timeout) (the heartbeat staleness monitor, and `child_timeout_seconds` when you opt in), so an unlimited budget never means a child can hang forever.
