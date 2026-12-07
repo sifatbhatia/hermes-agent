@@ -133,6 +133,78 @@ def _receiving_agent(authority, session_id, generation):
     return agent
 
 
+BOT_SIDE_LANE_MAX_TRANSFERS = 2
+
+
+def _bot_delivery_text(row):
+    """The text of a Bot Mode DM admission, or None for every other producer/input shape."""
+    payload = row.get('payload') or {}
+    descriptor = payload.get('local_automation_v1') or {}
+    text = payload.get('text')
+    if (set(payload) != {'text', 'local_automation_v1'} or not isinstance(text, str) or not text.strip()
+            or descriptor.get('identity') != row.get('request_id')
+            or not str(row.get('request_id') or '').startswith('bot:')):
+        return None
+    return text
+
+
+async def steer_bot_delivery(authority, ref, admission_id, *, max_transfers=BOT_SIDE_LANE_MAX_TRANSFERS):
+    """Best-effort owner-internal transfer of a FIFO-head Bot DM into the running turn.
+
+    The admission is already durable. This is only the same generation-fenced transfer
+    ``prompt.steer_queued`` performs, with two additional scheduling rules: the row must be the
+    FIFO head (no leapfrogging input that was already waiting) and a generation carries at most
+    ``max_transfers`` transferred rows. False leaves the ordinary queue unchanged; committed
+    transfer uncertainty is left to the claim's settlement fence, exactly as for a client steer.
+    """
+    stored = authority_persistence(authority).admissions.get(admission_id=admission_id)
+    if stored is None or stored.status != 'queued':
+        return False
+    from gateway.session_authority import admission_row
+    row = admission_row(stored)
+    text = _bot_delivery_text(row)
+    if text is None:
+        return False
+    queued = [row for row in authority_persistence(authority).admissions.list(session_id=ref.session_id)
+              if row.status == 'queued']
+    if not queued or queued[0].admission_id != admission_id:
+        return False
+    handle = authority._handle(ref)
+    if handle.execution_state != 'running':
+        return False
+    generation, live = handle.execution_generation, authority.sessions[ref.session_id]
+    with live.event_stream.lock:
+        entry = authority.steer_transfers.get(ref.session_id)
+        if entry is not None and entry[0] == generation and len(entry[1]) >= max_transfers:
+            return False
+        agent = _receiving_agent(authority, ref.session_id, generation)
+        if agent is None:
+            return False
+        _register(authority, ref.session_id, generation, admission_id)
+    from gateway.session_runtime_workers import tracked_write
+    admissions = authority_persistence(authority).admissions
+    try:
+        committed, fresh = await tracked_write(authority, partial(
+            admissions.steer, epoch=authority.epoch, admission_id=admission_id, generation=generation))
+    except AuthorityRefusal:
+        with live.event_stream.lock:
+            _unregister(authority, ref.session_id, generation, admission_id)
+        return False
+    if fresh:
+        with live.event_stream.lock:
+            delivered = _deliver(authority, ref.session_id, generation, agent, admission_id, text)
+        if not delivered:
+            await tracked_write(authority, partial(admissions.revert_steer, epoch=authority.epoch,
+                                                   admission_id=admission_id, generation=generation))
+            with live.event_stream.lock:
+                _unregister(authority, ref.session_id, generation, admission_id)
+            authority._publish_pending(ref)
+            authority._schedule(ref)
+            return False
+        authority._publish_pending(ref)
+    return fresh
+
+
 def _deliver(authority, session_id, generation, agent, admission_id, text):
     """Hand the committed text to the claim's agent; the caller holds the stream lock. False once the
     claim stopped executing (its settlement then decides the row) or its agent refused the text."""
