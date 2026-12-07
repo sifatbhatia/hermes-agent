@@ -10,7 +10,6 @@ Chromiums on one copy dir); it is terminated at exit or when THAT profile turns 
 from __future__ import annotations
 
 import contextlib
-import json
 import logging
 import os
 import sqlite3
@@ -129,19 +128,16 @@ def _snapshot_cookie_rows(copy_dir: str) -> int:
 def _live_cookie_count(cdp_url: str) -> Optional[int]:
     """Cookies the launched browser actually holds (``Storage.getCookies`` waits for the cookie store's load,
     so undecryptable rows are already gone); None when the browser can't be asked."""
-    from websockets.exceptions import WebSocketException
-    from websockets.sync.client import connect
-    from agent.proxy_bypass import loopback_connect_kwargs
+    from browser.driver import DriverError
+    from browser.driver_cdp import CDPDriver
+    driver = CDPDriver(cdp_url, timeout=_JAR_QUERY_TIMEOUT_S)
     try:
-        with connect(cdp_url, open_timeout=_JAR_QUERY_TIMEOUT_S, close_timeout=2, max_size=None,
-                     **loopback_connect_kwargs(cdp_url)) as ws:
-            ws.send(json.dumps({"id": 1, "method": "Storage.getCookies"}))
-            deadline = time.monotonic() + _JAR_QUERY_TIMEOUT_S
-            while time.monotonic() < deadline:
-                msg = json.loads(ws.recv(timeout=_JAR_QUERY_TIMEOUT_S))
-                if msg.get("id") == 1:
-                    return len((msg.get("result") or {}).get("cookies") or []) if "error" not in msg else None
-    except (OSError, TimeoutError, ValueError, WebSocketException) as exc:
+        driver.start()
+        try:
+            return len(driver.get_cookies())
+        finally:
+            driver.stop()
+    except DriverError as exc:
         logger.debug("real-profile: could not read the copy-browser's cookies: %s", exc)
     return None
 
@@ -218,6 +214,11 @@ def real_profile_cdp() -> tuple[Optional[str], Optional[str]]:
     from browser.lightpanda import using_lightpanda_engine
     if using_lightpanda_engine():
         return None, (_RP + "browser.engine is set to 'lightpanda', which cannot load a real Chromium profile. "
+                      "Set browser.engine to 'auto' to use real-profile browsing, or turn the toggle off.")
+    # Camoufox is a Firefox fork — it cannot load a real Chromium profile either.
+    from browser.session_camoufox import using_camoufox_engine
+    if using_camoufox_engine():
+        return None, (_RP + "browser.engine is set to 'camoufox', which cannot load a real Chromium profile. "
                       "Set browser.engine to 'auto' to use real-profile browsing, or turn the toggle off.")
     lock = _home_lock()
     if not lock.acquire(timeout=_LOCK_TIMEOUT_S):

@@ -396,6 +396,17 @@ def browser_cdp(method: str, params: Optional[dict[str, Any]] = None, target_id:
                           "Run: hermes pm repair")
     endpoint = _resolve_cdp_endpoint()
     if not endpoint:
+        try:
+            from browser.session_camoufox import using_camoufox_engine
+            camoufox_engine = using_camoufox_engine()
+        except Exception:  # health: allow BLE001 -- the honest hint must never break the error path
+            camoufox_engine = False
+        if camoufox_engine:
+            return tool_error(
+                "browser_cdp cannot work on browser.engine: camoufox — Camoufox is a Firefox fork driven "
+                "through Playwright and speaks no CDP at all. Use browser_exec instead (its helper surface "
+                "runs in-process over the camoufox driver), or switch browser.engine to auto/lightpanda "
+                "for a CDP-capable browser.", cdp_docs=CDP_DOCS_URL)
         return tool_error("No CDP endpoint is available. Run '/browser connect' to attach to a running Chrome, "
                           "Brave, Chromium, or Edge browser, or set 'browser.cdp_url' in config.yaml.", cdp_docs=CDP_DOCS_URL)
     if not endpoint.startswith(("ws://", "wss://")):

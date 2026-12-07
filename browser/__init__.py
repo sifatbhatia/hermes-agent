@@ -9,6 +9,10 @@
 - ``launcher``: launch, track and stop local Chromium processes.
 - ``launcher_holders``: cross-process holders of a shared-profile Chromium.
 - ``lightpanda``: the Lightpanda local engine.
+- ``driver``: the ``BrowserDriver`` interface — the sync operations surface every backend satisfies.
+- ``driver_cdp``: the CDP ``BrowserDriver`` (Chromium-family, sync websocket, flat sessions).
+- ``session_camoufox``: the Camoufox local engine — a stealth Firefox behind the driver interface,
+  driven in-process through Playwright marshalled onto a dedicated thread.
 - ``supervisor``: the persistent CDP supervisor (dialogs and frames); ``supervisor_dialogs`` and
   ``supervisor_frames`` are its two halves.
 - ``supervisor_capture``: the captured CDP handle for trusted in-process plugins.

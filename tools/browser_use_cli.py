@@ -52,6 +52,10 @@ _REAL_PROFILE_FALLBACK_SENTINEL = "_HERMES_BU_REAL_PROFILE_FALLBACK"
 _LOCAL_FALLBACK_SENTINEL = "_HERMES_BU_LOCAL_FALLBACK"
 # Where new/hidden tabs may be brought to the front: a browser_use_shot.ACTIVATE_* mode. Popped before launch.
 _CLOUD_BROWSER_SENTINEL = "_HERMES_BU_CLOUD_BROWSER"
+# The resolved session is driver-backed (Camoufox: no CDP endpoint at all) — the value is the
+# session name the camoufox driver registry keys on. The exec runs IN-PROCESS through
+# browser.driver_exec instead of the harness subprocess. Popped before any launch — never exported.
+_DRIVER_SESSION_SENTINEL = "_HERMES_BU_DRIVER_SESSION"
 
 # Prepended to the model's code for named sessions on SHARED browsers (a /browser connect CDP override): the
 # harness daemon attaches to the first existing page at startup, so two fresh named daemons can land on the
@@ -136,12 +140,18 @@ def _has_cdp_env(env: dict) -> bool:
 
 def _export_session_cdp(env: dict, get_session_info: Callable[[str], Any], cache_key: str,
                         fail_msg: Callable[[Exception], str], no_cdp_msg: str) -> Optional[str]:
-    """Export the CDP endpoint from ``get_session_info(cache_key)``; error string on failure / no CDP."""
+    """Export the CDP endpoint from ``get_session_info(cache_key)``; error string on failure / no CDP.
+    A driver-backed session (Camoufox) has no endpoint BY DESIGN: rather than erroring, the env
+    carries the driver sentinel and the exec runs in-process (``browser.driver_exec``)."""
     try:
-        cdp = str((get_session_info(cache_key) or {}).get("cdp_url") or "")
+        info = get_session_info(cache_key) or {}
+        cdp = str(info.get("cdp_url") or "")
     except Exception as e:
         return fail_msg(e)
     if not cdp:
+        if (info.get("features") or {}).get("camoufox"):
+            env[_DRIVER_SESSION_SENTINEL] = str(info.get("session_name") or "")
+            return None
         return no_cdp_msg
     _set_cdp_env(env, cdp)
     return None
@@ -613,6 +623,21 @@ def _run_cli_killing_process_group(cmd, code, env, timeout):
     return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
 
+def _run_driver_exec(session_name: str, code: str, workspace: Optional[str], timeout: int):
+    """In-process transport for a driver-backed (Camoufox) session: the same exec contract as the
+    subprocess — a fresh interpreter state, stdout/stderr capture, exit code — over the session's
+    driver instead of the harness daemon. There is no OS process to own or kill: the driver is
+    owned by the session layer, and a timeout simply outlives the (daemon-thread) exec."""
+    from browser.driver_exec import run_exec
+    from browser.session_camoufox import get_driver
+    driver = get_driver(session_name)
+    if driver is None or not driver.is_alive():
+        raise RuntimeError(
+            "the Camoufox browser for this session is gone (crashed or reaped). Retry — the session "
+            "layer starts a fresh one — or set browser.engine to auto for the packaged Chromium.")
+    return run_exec(driver, code, workspace=workspace, timeout_s=timeout)
+
+
 # How often a running browser_exec re-checks for the daemon its first call starts.
 _OWN_DURING_CALL_S = 0.5
 # Harness daemons this process drove: each latches BU_CDP_* at start and outlives every call, so a backend
@@ -825,7 +850,10 @@ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT
     # SHARED browser (/browser connect CDP override): pin each named session to its own tab (see
     # _OWN_TAB_PREAMBLE). Private per-name browsers skip this — nothing to collide with.
     private_browser = env.pop(_PRIVATE_BROWSER_SENTINEL, None)  # always pop: never exported to the CLI
-    if session and not private_browser:
+    # Driver-backed (Camoufox) session: the exec runs in-process over the driver, not the harness
+    # subprocess — Camoufox speaks no CDP. Always pop: never exported.
+    driver_session = env.pop(_DRIVER_SESSION_SENTINEL, None)
+    if session and not private_browser and driver_session is None:
         code = _OWN_TAB_PREAMBLE + code
     # Every backend: capture_screenshot() falls back to jpeg instead of hanging on a png a hidden tab never
     # renders; only on a cloud browser does it (and new_tab) bring the tab to the front (tools/browser_use_shot.py).
@@ -845,6 +873,21 @@ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT
     started = time.time()
 
     def dispatch() -> dict[str, Any]:
+        if driver_session is not None:
+            # In-process transport: no daemon to register or own (the driver is the session
+            # layer's), no CDP supervisor to attach (a documented gap), no process to kill.
+            try:
+                outcome = _run_driver_exec(driver_session, code, workspace, timeout)
+            except RuntimeError as e:  # the driver is gone — the exec itself reports as stderr+exit 1
+                return {"error_result": tool_error(str(e))}
+            if outcome.timed_out:
+                return {"error_result": tool_error(
+                    f"browser-use exec timed out after {timeout}s. The in-process exec may still be "
+                    f"running against the browser; retry with a larger timeout_s (max {_MAX_TIMEOUT_S}), "
+                    "or split the work into several calls that append to workspace files — anything "
+                    "already written to the workspace is preserved."
+                )}
+            return {"proc": outcome}
         _attach_vault_supervisor(env, task_id)
         with _driven_daemons_lock:
             daemon = daemon_identity(env)
@@ -872,8 +915,11 @@ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT
         dispatched = run_fenced({"features": {"local": True}}, dispatch)
     else:
         dispatched = dispatch()
-    _reload_if_republished(env, generation)
-    _own_harness_daemon(env)
+    if driver_session is None:
+        # Daemon bookkeeping is meaningless for an in-process exec: no harness daemon exists to
+        # reload on a backend swap or to hand to the owner-death supervisor.
+        _reload_if_republished(env, generation)
+        _own_harness_daemon(env)
     if "proc" not in dispatched:
         if "error_result" in dispatched:
             return dispatched["error_result"]

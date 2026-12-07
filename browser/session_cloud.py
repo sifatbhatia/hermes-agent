@@ -20,7 +20,7 @@ from utils import is_truthy_value
 logger = logging.getLogger(__name__)
 
 DEFAULT_COMMAND_TIMEOUT = 30
-_VALID_ENGINES = ("auto", "lightpanda")
+_VALID_ENGINES = ("auto", "lightpanda", "camoufox")
 
 # Per-profile memo for config-derived values: {name: {home_key: value}}. ``reset_caches`` clears it.
 _memo_slots: dict[str, dict[str, Any]] = {}
@@ -124,7 +124,7 @@ def user_data_dir() -> str:
 
 
 def get_browser_engine() -> str:
-    """``auto`` (packaged Chromium) or ``lightpanda``; ``chrome`` is accepted as ``auto``."""
+    """``auto`` (packaged Chromium), ``lightpanda`` or ``camoufox``; ``chrome`` is accepted as ``auto``."""
     def compute() -> str:
         engine = browser_cfg("engine", "auto", lambda v: str(v).strip().lower() if v and str(v).strip() else "auto")
         if engine == "chrome":
@@ -281,4 +281,5 @@ def browser_backend_name(local_engine: Optional[str] = None) -> str:
     provider = get_cloud_provider()
     if provider is not None:
         return str(getattr(provider, "name", "") or "other")
-    return "lightpanda" if get_browser_engine() == "lightpanda" else "local"
+    engine = get_browser_engine()
+    return engine if engine in ("lightpanda", "camoufox") else "local"

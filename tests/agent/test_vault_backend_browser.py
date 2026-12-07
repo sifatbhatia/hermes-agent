@@ -25,15 +25,69 @@ from agent.vault_backends import backend_for_handle, enabled_backends
 _PASSWORD = "correct horse battery staple 42"
 
 
-def _fake_page_target(page_url):
-    """A stand-in for the real ``_page_target`` context manager that yields a page CDP URL without
-    opening a browser tab (the resolver's CDP calls are mocked separately in these unit tests)."""
-    import contextlib
+class AutofillServer:
+    """A loopback DevTools endpoint implementing the wire surface ``resolve_login_password`` drives
+    through the real ``CDPDriver``: target create/attach/close, the field-point and value
+    ``Runtime.evaluate`` reads (discriminated the way the established tests do — the value read is
+    the only expression containing ``location.origin``), and the trusted ``Input.dispatchMouseEvent``
+    click. Chrome fills the password ONLY after the click lands, mirroring PasswordAutofillAgent:
+    ``swallow_click`` acknowledges the click without treating it as trusted, for the mutant test."""
 
-    @contextlib.contextmanager
-    def _cm(cdp_url, nav_url):
-        yield page_url
-    return _cm
+    def __init__(self, *, origin, username, password, swallow_click=False, error_on=None):
+        self.origin, self.username, self.password = origin, username, password
+        self.swallow_click = swallow_click
+        self.error_on = error_on or {}  # method -> message for a CDP error reply (connection stays up)
+        self.clicked = False
+        self.created: list[str] = []
+        self.closed: list[str] = []
+
+    def handle(self, ws):
+        for raw in ws:
+            try:
+                msg = json.loads(raw)
+            except ValueError:
+                continue
+            method, params = msg.get("method"), msg.get("params") or {}
+            if method in self.error_on:
+                ws.send(json.dumps({"id": msg["id"],
+                                    "error": {"code": -32000, "message": self.error_on[method]}}))
+                continue
+            result: dict = {}
+            if method == "Target.createTarget":
+                target_id = f"target-{len(self.created) + 1}"
+                self.created.append(target_id)
+                result = {"targetId": target_id}
+            elif method == "Target.attachToTarget":
+                result = {"sessionId": "sess-1"}
+            elif method == "Target.closeTarget":
+                self.closed.append(params.get("targetId"))
+                result = {"success": True}
+            elif method == "Input.dispatchMouseEvent":
+                if not self.swallow_click:
+                    self.clicked = True
+            elif method == "Runtime.evaluate":
+                expr = params.get("expression", "")
+                if "location.origin" not in expr:
+                    result = {"result": {"type": "string", "value": '{"x": 10, "y": 20}'}}
+                else:
+                    pw = self.password if self.clicked else ""
+                    user = self.username if self.clicked else ""
+                    result = {"result": {"type": "string", "value": json.dumps(
+                        {"password": pw, "username": user, "origin": self.origin})}}
+            ws.send(json.dumps({"id": msg["id"], "result": result}))
+
+
+def serve_autofill(**kwargs):
+    """Start the autofill fake on a loopback port; returns (server-control, AutofillServer, ws_url)."""
+    import threading
+
+    from websockets.sync.server import serve
+
+    fake = AutofillServer(**kwargs)
+    server = serve(fake.handle, "127.0.0.1", 0)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    port = server.socket.getsockname()[1]
+    return server, fake, f"ws://127.0.0.1:{port}/devtools/browser/fake"
 
 
 def _seed_login_data(copy_dir: Path, origin: str = "https://example.com/login",
@@ -129,33 +183,20 @@ def test_fill_is_password_blind_and_redaction_registered(real_profile):
 def test_resolve_refuses_wrong_account_on_multi_account_origin():
     """A saved login carrying a username only yields its password when the browser autofilled THAT
     username — otherwise a site with several saved accounts could hand back a different account's
-    password. The CDP read + autofill hop is mocked at the DOM-read boundary."""
+    password. The resolver runs unmodified against the wire-level autofill fake."""
     from browser import real_profile_logins as rpl
 
-    calls = {}
-
-    def fake_cdp_call(ws, mid, method, params=None):
-        if method == "Runtime.evaluate":
-            expr = (params or {}).get("expression", "")
-            # The value-read JS is the only one that reads ``location.origin``; the field-point JS is
-            # everything else (both now share the visibility helper's getBoundingClientRect call).
-            if "location.origin" not in expr:
-                return {"result": {"value": '{"x": 1, "y": 1}'}}  # field-point read
-            return {"result": {"value": calls["read_value"]}}      # password/username value read
-        return {"result": {}}
-
-    with patch.object(rpl, "_page_target", _fake_page_target("ws://page")), \
-         patch("websockets.sync.client.connect"), \
-         patch.object(rpl, "_cdp_call", side_effect=fake_cdp_call), \
-         patch("time.sleep"):
-        calls["read_value"] = ('{"password": "other-accts-pw", "username": "bob@example.com",'
-                               ' "origin": "https://example.com"}')
-        assert rpl.resolve_login_password("ws://b", "https://example.com/login",
+    server, fake, url = serve_autofill(origin="https://example.com", username="bob@example.com",
+                                       password="other-accts-pw")
+    try:
+        assert rpl.resolve_login_password(url, "https://example.com/login",
                                           "https://example.com", "alice@example.com") is None
-        calls["read_value"] = ('{"password": "alice-pw", "username": "alice@example.com",'
-                               ' "origin": "https://example.com"}')
-        assert rpl.resolve_login_password("ws://b", "https://example.com/login",
+        # Control: when the browser autofills the handle's own account, the password comes back.
+        fake.username, fake.password = "alice@example.com", "alice-pw"
+        assert rpl.resolve_login_password(url, "https://example.com/login",
                                           "https://example.com", "alice@example.com") == "alice-pw"
+    finally:
+        server.shutdown()
 
 
 # ── finding 1 (security): a redirect off the saved origin must never return another site's password ──
@@ -166,38 +207,19 @@ def test_resolve_refuses_when_page_redirected_off_saved_origin():
     saved origin, so a redirect can never leak a different site's password for this handle."""
     from browser import real_profile_logins as rpl
 
-    def fake_cdp_call(ws, mid, method, params=None):
-        if method == "Runtime.evaluate":
-            if "location.origin" not in (params or {}).get("expression", ""):
-                return {"result": {"value": '{"x": 1, "y": 1}'}}
-            # Autofilled a password, but the page is now on evil.example, NOT the saved origin.
-            return {"result": {"value": '{"password": "victim-site-pw", "username": "",'
-                                        ' "origin": "https://evil.example"}'}}
-        return {"result": {}}
-
-    with patch.object(rpl, "_page_target", _fake_page_target("ws://page")), \
-         patch("websockets.sync.client.connect"), \
-         patch.object(rpl, "_cdp_call", side_effect=fake_cdp_call), \
-         patch("time.sleep"):
+    # Autofilled a password, but the page is now on evil.example, NOT the saved origin.
+    server, fake, url = serve_autofill(origin="https://evil.example", username="",
+                                       password="victim-site-pw")
+    try:
         # No username on the handle, so only the origin recheck can stop the leak.
         assert rpl.resolve_login_password(
-            "ws://b", "https://bank.example/login", "https://bank.example", "") is None
+            url, "https://bank.example/login", "https://bank.example", "") is None
         # Control: same page, origin back on the saved origin -> the password is returned.
-
-    def fake_same_origin(ws, mid, method, params=None):
-        if method == "Runtime.evaluate":
-            if "location.origin" not in (params or {}).get("expression", ""):
-                return {"result": {"value": '{"x": 1, "y": 1}'}}
-            return {"result": {"value": '{"password": "victim-site-pw", "username": "",'
-                                        ' "origin": "https://bank.example"}'}}
-        return {"result": {}}
-
-    with patch.object(rpl, "_page_target", _fake_page_target("ws://page")), \
-         patch("websockets.sync.client.connect"), \
-         patch.object(rpl, "_cdp_call", side_effect=fake_same_origin), \
-         patch("time.sleep"):
+        fake.origin = "https://bank.example"
         assert rpl.resolve_login_password(
-            "ws://b", "https://bank.example/login", "https://bank.example", "") == "victim-site-pw"
+            url, "https://bank.example/login", "https://bank.example", "") == "victim-site-pw"
+    finally:
+        server.shutdown()
 
 
 # ── finding 3: the saved login PATH is preserved end to end (handle -> nav_url) ──────────────────
@@ -261,141 +283,72 @@ def test_list_prepares_snapshot_when_none_exists(tmp_path, monkeypatch):
 
 # ── finding 5: the temporary autofill tab is closed (Target.closeTarget), not just the socket ────
 
-def test_page_target_closes_the_tab_on_exit():
-    """``_page_target`` opens a tab for the autofill and must close it with ``Target.closeTarget`` on
-    exit — on both success and failure — so repeated fills never leak live pages."""
+def test_resolve_closes_the_autofill_tab_on_success_and_failure():
+    """The resolver opens a tab for the autofill and must close it with ``Target.closeTarget`` on
+    exit — on both success and failure — so repeated fills never leak live pages into the shared
+    real-profile browser. Asserted on the wire: the close frame must arrive at the endpoint."""
     from browser import real_profile_logins as rpl
+    from browser.driver import DriverError
 
-    closed = []
-    created = {"id": "TARGET-123"}
+    server, fake, url = serve_autofill(origin="https://example.com", username="jane@example.com",
+                                       password="pw")
+    try:
+        assert rpl.resolve_login_password(
+            url, "https://example.com/login", "https://example.com", "jane@example.com") == "pw"
+        assert fake.created and fake.closed == fake.created, "tab was not closed on success"
+    finally:
+        server.shutdown()
 
-    def fake_cdp_call(ws, mid, method, params=None):
-        if method == "Target.createTarget":
-            return {"targetId": created["id"]}
-        if method == "Target.closeTarget":
-            closed.append((params or {}).get("targetId"))
-        return {}
-
-    import contextlib
-
-    @contextlib.contextmanager
-    def fake_connect(url, **kwargs):
-        yield object()
-
-    with patch("websockets.sync.client.connect", fake_connect), \
-         patch.object(rpl, "_cdp_call", side_effect=fake_cdp_call):
-        with rpl._page_target("ws://browser/devtools/browser/abc", "https://example.com/login") as page_url:
-            assert created["id"] in page_url
-        assert closed == ["TARGET-123"], "tab was not closed on success"
-        # And it is still closed when the body raises.
-        closed.clear()
-        with pytest.raises(RuntimeError):
-            with rpl._page_target("ws://browser/devtools/browser/abc", "https://example.com/login"):
-                raise RuntimeError("boom")
-        assert closed == ["TARGET-123"], "tab was not closed on failure"
+    # Failure: the click itself is refused by the browser — the fill blows up mid-flow, the wire
+    # stays up, and the tab must STILL be closed before the error propagates.
+    server, fake, url = serve_autofill(origin="https://example.com", username="jane@example.com",
+                                       password="pw",
+                                       error_on={"Input.dispatchMouseEvent": "click refused"})
+    try:
+        with pytest.raises(DriverError, match="click refused"):
+            rpl.resolve_login_password(
+                url, "https://example.com/login", "https://example.com", "jane@example.com")
+        assert fake.created and fake.closed == fake.created, "tab was not closed on failure"
+    finally:
+        server.shutdown()
 
 
 # ── finding 6: drive the REAL resolver against a faithful CDP-level fake (no whole-function mock) ──
 
-class _FakeAutofillWS:
-    """A faithful fake of the real-profile browser's DevTools WebSocket for ONE page. It implements
-    the exact JSON-RPC methods ``resolve_login_password`` drives (``Page.enable``, ``Runtime.enable``,
-    the field-point ``Runtime.evaluate``, the trusted ``Input.dispatchMouseEvent`` click, and the
-    value ``Runtime.evaluate``) so the real resolver — field discovery, the trusted-click gesture, the
-    settle wait, the read-back, and the origin/username guards — runs unmodified. Chrome fills the
-    password ONLY after the trusted click, exactly like PasswordAutofillAgent; with the click removed
-    the password reads back empty and the resolver returns None (the mutant-proof check)."""
-
-    def __init__(self, *, origin, username, password):
-        self._origin, self._username, self._password = origin, username, password
-        self._clicked = False
-        self._pending = None
-
-    def send(self, payload):
-        self._pending = json.loads(payload)
-
-    def recv(self, timeout=None):
-        req = self._pending
-        mid, method, params = req["id"], req["method"], req.get("params", {})
-        result = {}
-        if method == "Input.dispatchMouseEvent":
-            self._clicked = True
-        elif method == "Runtime.evaluate":
-            expr = params.get("expression", "")
-            if "location.origin" not in expr:
-                result = {"result": {"value": '{"x": 10, "y": 20}'}}
-            else:
-                # The browser only fills after a trusted gesture landed on the form.
-                pw = self._password if self._clicked else ""
-                user = self._username if self._clicked else ""
-                result = {"result": {"value": json.dumps(
-                    {"password": pw, "username": user, "origin": self._origin})}}
-        return json.dumps({"id": mid, "result": result})
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *a):
-        return False
-
-
 def test_resolve_drives_real_autofill_mechanism_over_cdp_level_fake():
+    """The real resolver — field discovery, the trusted-click gesture, the settle poll, the
+    read-back, and the origin/username guards — runs unmodified end to end: through the real
+    ``CDPDriver``, over a real WebSocket, against the autofill endpoint fake. Chrome fills the
+    password only after the trusted click, exactly like PasswordAutofillAgent."""
     from browser import real_profile_logins as rpl
 
-    ws = _FakeAutofillWS(origin="https://example.com", username="jane@example.com",
-                         password="s3cret-from-browser")
-
-    def fake_connect(url, **kwargs):
-        return ws  # same fake page socket for the resolve connection
-
-    import contextlib
-
-    @contextlib.contextmanager
-    def fake_page_target(cdp_url, nav_url):
-        yield "ws://page"
-
-    with patch.object(rpl, "_page_target", fake_page_target), \
-         patch("websockets.sync.client.connect", fake_connect), \
-         patch("time.sleep"):
+    server, fake, url = serve_autofill(origin="https://example.com", username="jane@example.com",
+                                       password="s3cret-from-browser")
+    try:
         got = rpl.resolve_login_password(
-            "ws://browser", "https://example.com/login", "https://example.com", "jane@example.com")
+            url, "https://example.com/login", "https://example.com", "jane@example.com")
+    finally:
+        server.shutdown()
     assert got == "s3cret-from-browser"
+    assert fake.clicked, "the resolver never dispatched the trusted click"
 
 
 def test_resolve_returns_none_without_the_trusted_click_mutant():
     """Mutant-proof for finding 6: with the trusted click suppressed (PasswordAutofillAgent never
     fires), the real resolver reads an empty password and returns None — proving the test exercises
-    the click mechanism, not a stubbed value."""
+    the click mechanism, not a stubbed value. The autofill deadline is shortened because the fill
+    legitimately never arrives."""
     from browser import real_profile_logins as rpl
 
-    ws = _FakeAutofillWS(origin="https://example.com", username="jane@example.com",
-                         password="s3cret-from-browser")
-    ws.send = lambda payload, _w=ws: setattr(_w, "_pending", _swallow_click(payload))
-
-    def fake_connect(url, **kwargs):
-        return ws
-
-    import contextlib
-
-    @contextlib.contextmanager
-    def fake_page_target(cdp_url, nav_url):
-        yield "ws://page"
-
-    with patch.object(rpl, "_page_target", fake_page_target), \
-         patch("websockets.sync.client.connect", fake_connect), \
-         patch("time.sleep"):
-        got = rpl.resolve_login_password(
-            "ws://browser", "https://example.com/login", "https://example.com", "jane@example.com")
+    server, fake, url = serve_autofill(origin="https://example.com", username="jane@example.com",
+                                       password="s3cret-from-browser", swallow_click=True)
+    try:
+        with patch.object(rpl, "_AUTOFILL_WAIT_S", 0.3):
+            got = rpl.resolve_login_password(
+                url, "https://example.com/login", "https://example.com", "jane@example.com")
+    finally:
+        server.shutdown()
     assert got is None
-
-
-def _swallow_click(payload):
-    """Turn a dispatched mouse-event request into a no-op the fake acknowledges but never treats as a
-    trusted click, so the autofill never fires (used by the mutant test)."""
-    req = json.loads(payload)
-    if req.get("method") == "Input.dispatchMouseEvent":
-        req["method"] = "Input.ignored"
-    return req
 
 
 # ── finding 8: committed-but-WAL changes are visible (no immutable=1 on a live DB) ──────────────

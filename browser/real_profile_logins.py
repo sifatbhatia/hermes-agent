@@ -26,14 +26,12 @@ autofilled username must match it (a site with several saved accounts autofills 
 
 from __future__ import annotations
 
-import contextlib
-import itertools
 import json
 import logging
 import sqlite3
 import time
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import Optional
 
 logger = logging.getLogger(__name__)
 
@@ -105,44 +103,6 @@ def read_login_metadata(copy_dir: str) -> list[dict[str, str]]:
 
 
 # ── resolve: the browser autofills its own password; we read it over CDP (no decryption) ──────────
-
-def _cdp_call(ws, msg_id: int, method: str, params: Optional[dict] = None) -> dict:
-    ws.send(json.dumps({"id": msg_id, "method": method, "params": params or {}}))
-    deadline = time.monotonic() + _CDP_TIMEOUT_S
-    while time.monotonic() < deadline:
-        msg = json.loads(ws.recv(timeout=_CDP_TIMEOUT_S))
-        if msg.get("id") == msg_id:
-            if "error" in msg:
-                raise RuntimeError(f"{method} failed: {msg['error'].get('message', msg['error'])}")
-            return msg.get("result", {})
-    raise RuntimeError(f"{method} timed out")
-
-
-@contextlib.contextmanager
-def _page_target(cdp_url: str, target_url: str) -> Iterator[str]:
-    """Open ``target_url`` in a fresh tab of the real-profile browser and yield that tab's CDP URL.
-    The tab is ALWAYS closed over ``Target.closeTarget`` on exit (success or failure) so repeated
-    fills never leak live pages into the shared real-profile browser."""
-    from websockets.sync.client import connect
-
-    from agent.proxy_bypass import loopback_connect_kwargs
-    target_id: Optional[str] = None
-    with connect(cdp_url, open_timeout=_CDP_TIMEOUT_S, close_timeout=2, max_size=None,
-                 **loopback_connect_kwargs(cdp_url)) as ws:
-        created = _cdp_call(ws, 1, "Target.createTarget", {"url": target_url})
-        target_id = created.get("targetId")
-    # The per-tab debugger URL is derived from the browser-level URL's host.
-    base = cdp_url.rsplit("/devtools/", 1)[0]
-    try:
-        yield f"{base}/devtools/page/{target_id}"
-    finally:
-        if target_id:
-            try:
-                with connect(cdp_url, open_timeout=_CDP_TIMEOUT_S, close_timeout=2, max_size=None,
-                             **loopback_connect_kwargs(cdp_url)) as ws:
-                    _cdp_call(ws, 99, "Target.closeTarget", {"targetId": target_id})
-            except Exception as exc:  # health: allow BLE001 -- best-effort tab cleanup must never mask the resolve result or its error
-                logger.debug("real-profile logins: could not close autofill tab %s: %s", target_id, exc)
 
 
 # Shared JS: locate the sign-in form's password field and the username field TIED to it, rather than
@@ -260,26 +220,30 @@ def resolve_login_password(cdp_url: str, nav_url: str, origin: str, username: st
     mounts a second or two after navigation (SPA hydration) and a fill that lands slightly after the
     trusted click still resolve, instead of a single fixed sleep missing them.
     """
-    from websockets.sync.client import connect
-
-    from agent.proxy_bypass import loopback_connect_kwargs
-    ids = itertools.count(1)
-    with _page_target(cdp_url, nav_url) as page_url:
-        with connect(page_url, open_timeout=_CDP_TIMEOUT_S, close_timeout=2, max_size=None,
-                     **loopback_connect_kwargs(page_url)) as ws:
-            _cdp_call(ws, next(ids), "Page.enable")
-            _cdp_call(ws, next(ids), "Runtime.enable")
-            # Poll for a usable sign-in form (password field present) up to _FORM_WAIT_S: late-mounting
-            # forms would be missed by a single fixed sleep + one inspection.
-            xy = _wait_for_field_point(ws, ids)
-            if xy is None:
-                return None
-            # A TRUSTED click (not a scripted DOM event) is what makes Chrome offer+fill the credential.
-            for ev in ("mousePressed", "mouseReleased"):
-                _cdp_call(ws, next(ids), "Input.dispatchMouseEvent",
-                          {"type": ev, "x": xy["x"], "y": xy["y"], "button": "left", "clickCount": 1})
-            # Poll for autofill completion (a filled password) up to _AUTOFILL_WAIT_S.
-            filled = _wait_for_autofill(ws, ids)
+    from browser.driver_cdp import CDPDriver
+    driver = CDPDriver(cdp_url, timeout=_CDP_TIMEOUT_S)
+    driver.start()
+    target_id: Optional[str] = None
+    try:
+        # The tab is ALWAYS closed on exit (success or failure) so repeated fills never leak live
+        # pages into the shared real-profile browser.
+        target_id = driver.create_target(nav_url)
+        # Poll for a usable sign-in form (password field present) up to _FORM_WAIT_S: late-mounting
+        # forms would be missed by a single fixed sleep + one inspection.
+        xy = _wait_for_field_point(driver)
+        if xy is None:
+            return None
+        # A TRUSTED click (not a scripted DOM event) is what makes Chrome offer+fill the credential.
+        driver.click(xy["x"], xy["y"])
+        # Poll for autofill completion (a filled password) up to _AUTOFILL_WAIT_S.
+        filled = _wait_for_autofill(driver)
+    finally:
+        if target_id:
+            try:  # best-effort tab cleanup must never mask the resolve result or its error
+                driver.close_target(target_id)
+            except Exception as exc:  # health: allow BLE001 -- see above
+                logger.debug("real-profile logins: could not close autofill tab %s: %s", target_id, exc)
+        driver.stop()
     if not isinstance(filled, dict):
         return None
     password = filled.get("password")
@@ -297,13 +261,12 @@ def resolve_login_password(cdp_url: str, nav_url: str, origin: str, username: st
     return password
 
 
-def _wait_for_field_point(ws, ids: itertools.count) -> Optional[dict]:
+def _wait_for_field_point(driver) -> Optional[dict]:
     """Poll the page until a sign-in form's clickable field has rendered (bounded by _FORM_WAIT_S),
     returning its viewport-centre point, or None if none appears in time."""
     deadline = time.monotonic() + _FORM_WAIT_S
     while True:
-        point = _cdp_call(ws, next(ids), "Runtime.evaluate", {
-            "expression": _FIELD_POINT_JS, "returnByValue": True}).get("result", {}).get("value")
+        point = _evaluate_poll_expression(driver, _FIELD_POINT_JS)
         if point:
             try:
                 return json.loads(point)
@@ -314,17 +277,27 @@ def _wait_for_field_point(ws, ids: itertools.count) -> Optional[dict]:
         time.sleep(_POLL_INTERVAL_S)
 
 
-def _wait_for_autofill(ws, ids: itertools.count) -> Optional[dict]:
+def _evaluate_poll_expression(driver, expression: str) -> Optional[str]:
+    """One evaluate of ``expression``, or None while the page cannot answer yet. A JavaScript
+    exception means the page is mid-transition (the execution context is being swapped for the
+    navigating document), exactly like an empty read — the poll continues until its deadline."""
+    from browser.driver import DriverError
+    try:
+        value = driver.evaluate(expression)
+    except DriverError:
+        return None
+    return value if isinstance(value, str) else None
+
+
+def _wait_for_autofill(driver) -> Optional[dict]:
     """Poll the page until Chrome has autofilled a password (bounded by _AUTOFILL_WAIT_S), returning
     the parsed {password, username, origin} record. Returns the LAST read (which may have an empty
     password) so the caller's refusals still run; None only on an unreadable/invalid read."""
     deadline = time.monotonic() + _AUTOFILL_WAIT_S
     last: Optional[dict] = None
     while True:
-        read = _cdp_call(ws, next(ids), "Runtime.evaluate",
-                         {"expression": _READ_PASSWORD_VALUE_JS, "returnByValue": True})
-        raw = read.get("result", {}).get("value")
-        if isinstance(raw, str):
+        raw = _evaluate_poll_expression(driver, _READ_PASSWORD_VALUE_JS)
+        if raw is not None:
             try:
                 parsed = json.loads(raw)
             except (json.JSONDecodeError, ValueError):

@@ -9,10 +9,10 @@ session marked ``fallback_from_cloud``) > local.
 The local branch is NOT itself a fallback chain. It tries the consented real profile when
 ``browser.use_real_profile`` is on, and otherwise (consent off, the profile can't load, or a
 no-profile engine like Lightpanda) runs a browser that does not load the real profile, on the
-configured engine: the packaged Chromium by default, or Lightpanda only when
-``browser.engine: lightpanda`` is set. That browser is fresh unless a persistent profile is
+configured engine: the packaged Chromium by default, or Lightpanda / Camoufox when
+``browser.engine`` names one. That browser is fresh unless a persistent profile is
 configured (``browser.user_data_dir``, Bot Desktop), which keeps its own cookies across runs.
-Lightpanda is a configured engine choice, never a rung tried automatically.
+Lightpanda and Camoufox are configured engine choices, never a rung tried automatically.
 
 State lives here; sibling modules (``browser_session_*``) late-import this module inside functions.
 """
@@ -228,6 +228,20 @@ def _create_lightpanda_session(cache_key: str) -> dict[str, Any]:
     return info
 
 
+def _create_camoufox_session(cache_key: str) -> dict[str, Any]:
+    """Camoufox session: a stealth Firefox driven in-process through Playwright, registered under the
+    session name (``browser.session_camoufox.get_driver``). There is NO ``cdp_url`` — Camoufox speaks
+    no CDP — so ``browser_exec``'s harness, the CDP supervisor and ``browser_cdp`` cannot serve it."""
+    from browser.session_camoufox import launch_camoufox
+    from browser.session_cloud import is_headed_mode
+    info = _session_record("cf", None, {"local": True, "camoufox": True})
+    driver, err = launch_camoufox(info["session_name"], headless=not is_headed_mode())
+    if err:
+        raise RuntimeError(err)
+    logger.info("Created Camoufox session %s for %s", info["session_name"], cache_key)
+    return info
+
+
 def _create_local_session(cache_key: str, allow_real_profile: bool = True) -> dict[str, Any]:
     """Local session. The ONE place real profile vs fresh browser is decided: when the consented profile
     can't load, the fresh browser carries ``real_profile_unavailable`` so the first result tells the model it
@@ -245,8 +259,20 @@ def _create_local_session(cache_key: str, allow_real_profile: bool = True) -> di
             info.update(launcher_key=real_profile_key(), shared_profile=True)
             logger.info("Created real-profile local session %s for %s", info["session_name"], cache_key)
             return info
+    # Engine dispatch goes through each engine's predicate (lazily imported so the lookup happens
+    # where tests and ops patching expect it), chromium the default when no engine claims the session.
     from browser.lightpanda import using_lightpanda_engine
-    info = _create_lightpanda_session(cache_key) if using_lightpanda_engine() else _create_chromium_session(cache_key)
+    from browser.session_camoufox import using_camoufox_engine
+    engine_dispatch = (
+        (using_lightpanda_engine, _create_lightpanda_session),
+        (using_camoufox_engine, _create_camoufox_session),
+    )
+    factory = _create_chromium_session
+    for predicate, candidate in engine_dispatch:
+        if predicate():
+            factory = candidate
+            break
+    info = factory(cache_key)
     if fallback_note:
         info["real_profile_unavailable"] = fallback_note
     return info
@@ -303,6 +329,12 @@ def _backend_dead(session_info: dict[str, Any]) -> bool:
         from browser.lightpanda import get_server
         server = get_server(session_info.get("session_name", ""))
         return server is None or not server.is_alive()
+    if features.get("camoufox"):
+        from browser.session_camoufox import get_driver
+        driver = get_driver(session_info.get("session_name", ""))
+        # Cheap liveness only (the driver thread): a wedged browser whose thread still answers its
+        # queue is not detected here — the first operation's timeout is what surfaces that.
+        return driver is None or not driver.is_alive()
     if features.get("sandbox"):
         from browser.session_sandbox import sandbox_browser_alive
         return not sandbox_browser_alive(session_info)
