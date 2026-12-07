@@ -287,10 +287,19 @@ def _content_filter_fallback(st: _Trunc, _retry: TurnRetryState) -> Optional[Tru
     agent._emit_diagnostic_status("Content filter terminated stream; switching to fallback...")
     if agent._try_activate_fallback(reason=FailoverReason.content_policy_blocked):
         logger.warning("%sContent filter terminated the stream — switched to fallback", agent.log_prefix)
-        # Roll partial content back to the last clean turn so the fallback gets a
-        # coherent continuation point; unmark survivors (their text left the partial).
+        # Drop only THIS turn's continuation scaffolding so the fallback gets a coherent
+        # continuation point. ``_get_messages_up_to_last_assistant`` cut everything after the
+        # previous assistant turn — including tool rounds that already executed and persisted —
+        # which made the fallback RE-RUN those tools. Collapse the fragment/nudge rows instead;
+        # completed assistant tool_calls and their tool results survive.
         if st.truncated_response_parts:
-            st.messages = agent._get_messages_up_to_last_assistant(st.messages)
+            _turn_idx = st.current_turn_user_idx
+            if isinstance(_turn_idx, int) and 0 <= _turn_idx < len(st.messages):
+                collapse_continuation_trail(
+                    agent, st.messages, _turn_idx, finish_reason="length",
+                )
+            else:
+                st.messages = agent._get_messages_up_to_last_assistant(st.messages)
         for _frag in st.messages:
             if isinstance(_frag, dict):
                 _frag.pop("_length_continuation_fragment", None)
