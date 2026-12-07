@@ -84,30 +84,49 @@ class ExecOutcome:
 
 
 class _TabState:
-    """Per-driver attached-tab state, persisted across execs (the daemon's target_id analogue)."""
+    """Per-session attached-tab state, persisted across execs (the daemon's target_id analogue).
+
+    A shared per-bot browser has tabs from many sessions. ``owned`` is the set this session may
+    see/drive; ``current`` is the attached one. Targets never enter ``owned`` unless this session
+    created them (or a driver view explicitly adopted a popup), so a sibling session's tabs are
+    neither listed nor addressable.
+    """
 
     def __init__(self) -> None:
         self.current: Optional[str] = None
+        self.owned: set[str] = set()
 
 
 _states_lock = threading.Lock()
-_states: weakref.WeakKeyDictionary[BrowserDriver, _TabState] = weakref.WeakKeyDictionary()
+# driver -> {browser_exec session scope -> _TabState}. Scope is the browser session's stable
+# identity, so two sessions sharing one Camoufox engine keep independent current/owned tabs.
+_states: weakref.WeakKeyDictionary[BrowserDriver, dict[str, _TabState]] = weakref.WeakKeyDictionary()
 
 
-def _state_for(driver: BrowserDriver) -> _TabState:
+def _state_for(driver: BrowserDriver, scope: str) -> _TabState:
     with _states_lock:
-        state = _states.get(driver)
+        by_scope = _states.get(driver)
+        if by_scope is None:
+            by_scope = _states[driver] = {}
+        state = by_scope.get(scope)
         if state is None:
-            state = _TabState()
-            _states[driver] = state
+            state = by_scope[scope] = _TabState()
         return state
 
 
-def drop_state(driver: BrowserDriver) -> None:
-    """Forget the tab state for ``driver`` (session teardown; the weak registry would eventually
-    collect it anyway, but a stopped driver should not hand its stale tab ids to a successor)."""
+def drop_state(driver: BrowserDriver, scope: Optional[str] = None) -> None:
+    """Forget one session's tab state (or all of ``driver``'s when ``scope`` is None).
+
+    Called on session teardown; the weak registry would eventually collect it anyway, but a stopped
+    session should not hand its stale tab ids to a successor.
+    """
     with _states_lock:
-        _states.pop(driver, None)
+        if scope is None:
+            _states.pop(driver, None)
+            return
+        by_scope = _states.get(driver)
+        if by_scope is not None:
+            by_scope.pop(scope, None)
 
 
 class _ExecContext:
@@ -131,10 +150,25 @@ def _helpers(ctx: _ExecContext) -> dict:
     # ── attach state ─────────────────────────────────────────────────────────
 
     def _live_targets() -> list:
+        """Targets this session owns, never a sibling session's tabs on a shared browser.
+
+        A ``CamoufoxDriverView`` is already scoped to its owned set. A plain driver (unit tests,
+        the knob-off ephemeral engine) owns its whole browser, so every target it lists is this
+        session's — the historical behavior. That distinction is what keeps a shared per-bot
+        browser from leaking tabs between sessions while leaving ephemeral browsers untouched.
+        """
         try:
-            return driver.list_targets()
+            targets = driver.list_targets()
         except DriverError:
             return []
+        if getattr(driver, "scoped_tabs", False):
+            for t in targets:
+                state.owned.add(t.target_id)
+            return [t for t in targets if t.target_id in state.owned]
+        # Plain driver: one browser, one session — adopt whatever is open (legacy behavior).
+        for t in targets:
+            state.owned.add(t.target_id)
+        return [t for t in targets if t.target_id in state.owned]
 
     def _ensure_current() -> Optional[str]:
         """The daemon-startup attach analogue: keep the attached tab while it lives, else adopt the
@@ -156,9 +190,11 @@ def _helpers(ctx: _ExecContext) -> dict:
             return state.current
         if not targets:
             state.current = driver.create_target("about:blank")
+            state.owned.add(state.current)
             return state.current
         driver.attach(targets[0].target_id)
         state.current = targets[0].target_id
+        state.owned.add(state.current)
         return state.current
 
     def _target_id_of(target) -> Optional[str]:
@@ -318,23 +354,33 @@ def _helpers(ctx: _ExecContext) -> dict:
         except DriverError:
             pass
 
+    def _require_owned(target_id) -> str:
+        if target_id not in state.owned:
+            raise RuntimeError(f"tab {target_id!r} does not belong to this browser session")
+        return target_id
+
     def activate_tab(target):
-        target_id = _target_id_of(target)
+        target_id = _require_owned(_target_id_of(target))
         driver.activate_target(target_id)
         return target_id
 
     def switch_tab(target, activate=False):
         """Attach the agent to another tab. Returns an opaque session token (the CDP session id is
-        a harness-daemon concept; nothing in the documented surface consumes it)."""
+        a harness-daemon concept; nothing in the documented surface consumes it).
+
+        On a shared per-bot browser the target must be one of this session's tabs.
+        """
         target_id = _target_id_of(target)
         known = {t.target_id for t in _live_targets()}
         if target_id not in known:
             raise RuntimeError(f"switch_tab: no such tab: {target_id!r}")
+        _require_owned(target_id)
         _unmark_tab()  # still attached to the previous tab: the unmark evaluates there
         if activate:
             activate_tab(target_id)
         driver.attach(target_id)
         state.current = target_id
+        state.owned.add(target_id)
         _mark_tab()
         return f"driver-{target_id}"
 
@@ -356,17 +402,20 @@ def _helpers(ctx: _ExecContext) -> dict:
         target_id = driver.create_target("about:blank")
         driver.attach(target_id)  # create_target already attaches; explicit for backend parity
         state.current = target_id
+        state.owned.add(target_id)
         _mark_tab()
         if url != "about:blank":
             goto_url(url)
         return target_id
 
     def close_tab(target=None):
-        """Close a tab (the current one by default)."""
+        """Close a tab (the current one by default). A session can only close its own tab."""
         target_id = _target_id_of(target)
         if target_id is None:
             target_id = current_tab()["targetId"]
+        _require_owned(target_id)
         driver.close_target(target_id)
+        state.owned.discard(target_id)
         if state.current == target_id:
             state.current = None
 
@@ -557,14 +606,17 @@ class _ExecFailed(Exception):
 
 
 def run_exec(driver: BrowserDriver, code: str, *, workspace: Optional[str] = None,
-             timeout_s: float = 300.0) -> ExecOutcome:
+             timeout_s: float = 300.0, session_scope: str = "default") -> ExecOutcome:
     """Run harness-style ``code`` in-process over ``driver``; returns the subprocess-shaped outcome.
 
-    The exec runs on a daemon worker thread so the tool timeout can fire without killing anything
-    driver-bound: driver operations carry their own timeouts, and a pure-Python wedge leaks only
-    the daemon thread (the browser stays consistent because every driver call is serialized).
+    ``session_scope`` is the browser session's stable identity (the browser_exec cache key). It
+    selects the per-session tab state so sessions sharing one per-bot browser see and drive only
+    their own tabs. The exec runs on a daemon worker thread so the tool timeout can fire without
+    killing anything driver-bound: driver operations carry their own timeouts, and a pure-Python
+    wedge leaks only the daemon thread (the browser stays consistent because every driver call is
+    serialized).
     """
-    state = _state_for(driver)
+    state = _state_for(driver, session_scope)
     ctx = _ExecContext(driver, state, workspace)
     previous_workspace = os.environ.get("BH_AGENT_WORKSPACE")
     if workspace:

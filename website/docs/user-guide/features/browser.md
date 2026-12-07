@@ -101,8 +101,10 @@ configured, Hermes starts a Chromium for the session itself and points
 `chrome://inspect` toggle to enable and no "Allow remote debugging?" popup —
 and it works on headless servers with no desktop browser at all.
 
-- **One browser per session**, with a fresh, throwaway profile by default: the
-  agent starts logged into nothing, and nothing persists after the session.
+- **One persistent browser identity per bot by default.** Cookies, logins,
+  localStorage and history live in `<HERMES_HOME>/browser` for the active
+  profile (including the default profile) and survive sessions and restarts.
+  Two bots use two directories and never share browser state.
 - **Headless by default.** Set `browser.headed: true` for a visible window (see
   [below](#headed-mode-visible-browser-window)).
 - **Automatic cleanup.** The browser is closed after `browser.inactivity_timeout`
@@ -147,16 +149,37 @@ that device.
 ```yaml
 browser:
   executable_path: ""     # Chromium binary to launch instead of the packaged one
-  user_data_dir: ""       # persistent profile directory; "" = fresh profile per session
+  per_bot_profile: true   # default: <HERMES_HOME>/browser is this bot's persistent identity
+  user_data_dir: ""       # explicit override; wins over per_bot_profile ("" = per-bot default)
   chromium_args: []       # extra Chromium command-line flags, e.g. ["--lang=de-DE"]
   headed: false           # true = visible window
   command_timeout: 30     # Chromium launch timeout floor (seconds)
   inactivity_timeout: 120 # close an idle browser after N seconds
 ```
 
-`browser.user_data_dir` keeps cookies and logins across sessions: every session
-then shares that one profile directory. Leave it empty for isolated, throwaway
-browsing.
+`browser.per_bot_profile` is on by default: every session of a bot reuses that
+bot's `<HERMES_HOME>/browser` profile, so logins persist across sessions and
+restarts while another bot's browser state stays separate. The default profile
+is a bot identity too. The directory is created with mode 0700.
+
+`browser.user_data_dir` is the explicit per-profile override and always wins:
+every session of that profile then shares the pinned directory, exactly as
+before. Relative paths resolve against the profile's `HERMES_HOME`; `~` expands.
+
+Set `browser.per_bot_profile: false` (with no `user_data_dir`) to restore the
+previous fresh, throwaway profile per session. A bot's sessions share one
+Chromium on the persistent directory; same-profile launches are serialized by
+the launcher's cross-process profile lock, while different bots use different
+directories and run in parallel.
+
+**Tab isolation boundary.** The in-process Camoufox driver scopes `list_tabs`,
+`switch_tab`, `new_tab` and `close_tab` to the calling session. On the
+Chromium/harness path, tab scoping is provided by the harness daemon's
+per-session attachment and Hermes's own-tab handling; Hermes does not intercept
+raw `Target.*` CDP calls in the harness subprocess, so a model that calls the
+raw `cdp()` helper directly could inspect other tabs of the same shared
+browser. The local bot profile is a per-bot identity boundary, not a security
+boundary against code the model is already allowed to run.
 
 ### Headed mode (visible browser window)
 

@@ -428,8 +428,13 @@ DEFAULT_CONFIG = {
         # Chromium binary for local sessions. "" = pm's chromium (`hermes pm install chromium`), the
         # Docker image's build, else a system chromium where pm builds none (Termux).
         "executable_path": "",
-        # Persistent Chromium profile directory shared by local sessions; "" = a fresh throwaway
-        # profile per session.
+        # Per-bot persistent browser identity: cookies, logins, localStorage and history live in
+        # <HERMES_HOME>/browser and survive sessions/restarts. The default profile is its own bot
+        # identity. False restores the historical fresh throwaway profile per session.
+        "per_bot_profile": True,
+        # Explicit persistent Chromium profile directory shared by local sessions; overrides
+        # per_bot_profile. "" = use the per-bot default (or a fresh throwaway when
+        # per_bot_profile is false). The hybrid ::local sidecar only uses this explicit pin.
         "user_data_dir": "",
         "chromium_args": [],  # extra Chromium flags for local sessions, e.g. ["--lang=de"]
         # Cloud provider: LAN/localhost URLs open in a local Chromium (ignores allow_private_urls; False refuses)

@@ -637,7 +637,9 @@ def _run_driver_exec(session_name: str, code: str, workspace: Optional[str], tim
             "the Camoufox browser for this session is gone (crashed or reaped). Retry — the session "
             "layer starts a fresh one — or set browser.engine to auto for the packaged Chromium.")
     register_task_driver(task_id or "default", driver)  # browser_dialog finds the task's browser here
-    return run_exec(driver, code, workspace=workspace, timeout_s=timeout)
+    # The driver session name is the browser_exec cache key; it scopes the per-session tab state
+    # so sessions sharing one per-bot persistent browser do not see each other's tabs.
+    return run_exec(driver, code, workspace=workspace, timeout_s=timeout, session_scope=session_name)
 
 
 def _dispatch_driver_exec(driver_session: str, code: str, workspace: Optional[str], timeout: int,

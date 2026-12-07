@@ -3125,7 +3125,8 @@ browser:
   engine: auto                   # auto (Chromium) | lightpanda ("chrome" is accepted as auto)
   # Local Chromium launched by Hermes
   executable_path: ""            # Chromium binary override; "" = the packaged Chromium
-  user_data_dir: ""              # Persistent profile shared by every session; "" = fresh profile per session
+  per_bot_profile: true          # Per-bot persistent browser identity in <HERMES_HOME>/browser
+  user_data_dir: ""              # Explicit persistent profile; overrides per_bot_profile ("" = per-bot default)
   chromium_args: []              # Extra Chromium command-line flags, e.g. ["--lang=de-DE"]
                                  # (--disable-features entries are merged with Hermes' own into one switch)
   # Cloud browser selection (written by `hermes tools` → Browser Automation)

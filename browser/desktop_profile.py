@@ -19,15 +19,23 @@ from bots.desktop import runtime
 
 DISK_CACHE_BYTES = 256 * 1024 * 1024
 
+# The agent's persistent browser identity on a profile with no Bot Desktop screen. Kept as one
+# module-level name so the session layer, the dock resolver and the docs agree on the layout.
+PROFILE_BROWSER_DIRNAME = "browser"
+
 _SYSTEM_BROWSERS = ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser")
 
 
 def profile_dir() -> Path:
-    """User-data-dir the bot's browser uses on this profile's screen. ``browser.user_data_dir`` pins your own:
-    ``~`` expands, and a relative path is anchored at this profile's HERMES_HOME (where the rest of the screen's
-    state lives), so ``pin`` means ``<HERMES_HOME>/pin`` and two profiles never share one jar by accident."""
-    from browser.session_cloud import user_data_dir
-    override = user_data_dir()
+    """User-data-dir the bot's browser uses on this profile's screen.
+
+    ``browser.user_data_dir`` pins your own: ``~`` expands, and a relative path is anchored at this
+    profile's HERMES_HOME (where the rest of the screen's state lives), so ``pin`` means
+    ``<HERMES_HOME>/pin`` and two profiles never share one jar by accident. With no explicit pin the
+    dock and the agent share this profile's ``<HERMES_HOME>/bot-desktop/browser-profile`` identity.
+    ``browser.per_bot_profile``'s new default does not move the existing screen-scoped identity."""
+    from browser.session_cloud import configured_user_data_dir
+    override = configured_user_data_dir()
     return Path(override) if override else runtime.state_dir() / "browser-profile"
 
 

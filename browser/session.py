@@ -10,8 +10,10 @@ The local branch is NOT itself a fallback chain. It tries the consented real pro
 ``browser.use_real_profile`` is on, and otherwise (consent off, the profile can't load, or a
 no-profile engine like Lightpanda) runs a browser that does not load the real profile, on the
 configured engine: the packaged Chromium by default, or Lightpanda / Camoufox when
-``browser.engine`` names one. That browser is fresh unless a persistent profile is
-configured (``browser.user_data_dir``, Bot Desktop), which keeps its own cookies across runs.
+``browser.engine`` names one. That browser uses the bot's persistent profile (``<HERMES_HOME>/browser`` by
+default; ``browser.user_data_dir`` overrides it; Bot Desktop has its own screen-scoped profile),
+which keeps its own cookies across runs. ``browser.per_bot_profile: false`` restores the old
+fresh-per-session behavior.
 Lightpanda and Camoufox are configured engine choices, never a rung tried automatically.
 
 State lives here; sibling modules (``browser_session_*``) late-import this module inside functions.
@@ -26,7 +28,7 @@ import uuid
 from typing import Any, Callable, Optional
 
 from hermes_cli.config import DEFAULT_CONFIG
-from hermes_constants import hermes_home_key
+from hermes_constants import hermes_home_key, profile_name_for_home
 from utils import env_int
 
 logger = logging.getLogger(__name__)
@@ -170,7 +172,11 @@ def session_for_task(task_id: Optional[str]) -> dict[str, Any]:
 def _bot_desktop_target() -> Optional[tuple[str, dict[str, Any]]]:
     """``(launcher key, launch kwargs)`` for the shared Bot Desktop profile while its host screen is up: the
     agent's Chromium and the dock's Browser icon are THE SAME browser (binary + user-data-dir), and a dock
-    instance a human already started is attached, never relaunched."""
+    instance a human already started is attached, never relaunched.
+
+    Reads the explicit ``browser.user_data_dir`` override through ``desktop_profile.profile_dir()``;
+    the per-bot default never replaces this screen-scoped identity.
+    """
     from bots.desktop import runtime as _bd_runtime
     if not _bd_runtime.published_env().get("DISPLAY"):
         return None
@@ -181,16 +187,52 @@ def _bot_desktop_target() -> Optional[tuple[str, dict[str, Any]]]:
 
 
 def _launch_target(cache_key: str) -> tuple[str, dict[str, Any], bool]:
-    """``(launcher key, launch kwargs, shared)``. A persistent profile (Bot Desktop, ``browser.user_data_dir``)
-    is keyed by its dir so every cache key shares the one Chromium Chromium's singleton allows on it."""
+    """``(launcher key, launch kwargs, shared)``.
+
+    A persistent profile (Bot Desktop, explicit ``browser.user_data_dir``, or the per-bot default)
+    is keyed by its dir so every cache key of one bot shares the one Chromium Chromium's singleton
+    allows on it. Two bots get different dirs, so their launches never serialize against each other.
+    With ``browser.per_bot_profile: false`` and no explicit pin this is exactly the historical
+    ``(cache_key, {}, False)`` ephemeral path.
+    """
     bot_desktop = _bot_desktop_target()
     if bot_desktop is not None:
         return bot_desktop[0], bot_desktop[1], True
-    from browser.session_cloud import user_data_dir
-    udd = user_data_dir()
+    udd = _persistent_dir_for(cache_key)
     if udd:
         return f"profile:{udd}", {"user_data_dir": udd, "ephemeral": False}, True
     return cache_key, {}, False
+
+
+def _persistent_dir_for(cache_key: str) -> str:
+    """Persistent dir for a local session key, or "" for the legacy ephemeral path.
+
+    The hybrid ``::local`` sidecar is deliberately excluded from the per-bot default: it exists to
+    reach private hosts the model chose, and must not carry the bot's cookie jar there. An explicit
+    ``browser.user_data_dir`` is the operator's own choice and keeps its historical behavior for
+    every local session, sidecar included.
+    """
+    from browser.session_cloud import configured_user_data_dir, user_data_dir
+    if is_local_sidecar_key(cache_key):
+        return configured_user_data_dir()
+    return user_data_dir()
+
+
+def browser_profile_dir(cache_key: Optional[str] = None, *, bot_desktop: bool = True) -> str:
+    """The persistent browser profile dir this session's bot uses, or "" for an ephemeral one.
+
+    One resolution for all local engines so a profile never has two identities. The Bot Desktop
+    screen, when up, owns the CHROMIUM dir through ``desktop_profile.profile_dir()``; Camoufox
+    passes ``bot_desktop=False`` because it is a Firefox engine and must not be pointed at the
+    Chromium dock profile.
+    """
+    if bot_desktop and _bot_desktop_target() is not None:
+        from browser import desktop_profile
+        return str(desktop_profile.profile_dir())
+    if cache_key is not None:
+        return _persistent_dir_for(cache_key)
+    from browser.session_cloud import user_data_dir
+    return user_data_dir()
 
 
 def _create_chromium_session(cache_key: str) -> dict[str, Any]:
@@ -211,7 +253,8 @@ def _create_chromium_session(cache_key: str) -> dict[str, Any]:
     if browser is None:
         raise RuntimeError(err or "the local browser could not be started")
     info = _session_record("h", browser.cdp_url, {"local": True})
-    info.update(launcher_key=launcher_key, shared_profile=shared)
+    info.update(launcher_key=launcher_key, shared_profile=shared,
+                browser_profile_dir=str(kwargs.get("user_data_dir") or ""))
     logger.info("Created local browser session %s for %s (Chromium pid %s)", info["session_name"], cache_key, browser.pid)
     return info
 
@@ -224,6 +267,7 @@ def _create_lightpanda_session(cache_key: str) -> dict[str, Any]:
     if err:
         raise RuntimeError(err)
     info["cdp_url"] = server.cdp_url
+    info["browser_profile_dir"] = ""
     logger.info("Created Lightpanda session %s (port %s) for %s", info["session_name"], server.port, cache_key)
     return info
 
@@ -231,11 +275,20 @@ def _create_lightpanda_session(cache_key: str) -> dict[str, Any]:
 def _create_camoufox_session(cache_key: str) -> dict[str, Any]:
     """Camoufox session: a stealth Firefox driven in-process through Playwright, registered under the
     session name (``browser.session_camoufox.get_driver``). There is NO ``cdp_url`` — Camoufox speaks
-    no CDP — so ``browser_exec``'s harness, the CDP supervisor and ``browser_cdp`` cannot serve it."""
+    no CDP — so ``browser_exec``'s harness, the CDP supervisor and ``browser_cdp`` cannot serve it.
+
+    A persistent per-bot profile is passed as Camoufox's ``user_data_dir`` with
+    ``persistent_context=True``; an empty dir (knob off) preserves the exact legacy call.
+    """
     from browser.session_camoufox import launch_camoufox  # health: allow PLC0415 -- optional-extra engine: top-level import would probe it for every user
     from browser.session_cloud import is_headed_mode  # health: allow PLC0415 -- mirrors the lightpanda lazy-import seam beside it
     info = _session_record("cf", None, {"local": True, "camoufox": True})
-    _driver, err = launch_camoufox(info["session_name"], headless=not is_headed_mode())
+    # Camoufox is Firefox: it never uses the Bot Desktop's Chromium profile, even when the
+    # screen is up. It still uses the same per-bot identity dir as headless Chromium sessions.
+    profile_dir = browser_profile_dir(cache_key, bot_desktop=False)
+    info["browser_profile_dir"] = profile_dir
+    _driver, err = launch_camoufox(info["session_name"], headless=not is_headed_mode(),
+                                   user_data_dir=profile_dir)
     if err:
         raise RuntimeError(err)
     logger.info("Created Camoufox session %s for %s", info["session_name"], cache_key)
@@ -256,7 +309,7 @@ def _create_local_session(cache_key: str, allow_real_profile: bool = True) -> di
             fallback_note = real_profile_fallback_note(err)
         elif cdp_url:
             info = _session_record("rp", cdp_url, {"local": True, "real_profile": True})
-            info.update(launcher_key=real_profile_key(), shared_profile=True)
+            info.update(launcher_key=real_profile_key(), shared_profile=True, browser_profile_dir="")
             logger.info("Created real-profile local session %s for %s", info["session_name"], cache_key)
             return info
     # Engine dispatch goes through each engine's predicate (lazily imported so the lookup happens
@@ -366,7 +419,11 @@ def _publish(cache_key: str, session_info: dict[str, Any], home_key: str) -> dic
     session_info = dict(session_info)
     session_info.setdefault("session_key", cache_key)
     session_info.setdefault("owner_task_id", owner_task_id(cache_key))
+    # The profile that owns this browser. ``home_key`` is the stable identity; ``owner_profile`` is
+    # the human-readable profile id (the default profile answers "default").
     session_info.setdefault("home_key", home_key)  # the profile reaped on /browser connect
+    session_info.setdefault("owner_profile", profile_name_for_home(home_key) or "default")
+    session_info.setdefault("browser_profile_dir", session_info.get("browser_profile_dir") or "")
     _active_sessions[cache_key] = session_info
     return session_info
 

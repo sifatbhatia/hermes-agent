@@ -1,7 +1,8 @@
 """Camoufox local engine: a stealth Firefox driven through Playwright behind ``BrowserDriver``.
 
-With ``browser.engine: camoufox``, each browser session owns one ``CamoufoxDriver`` and every
-browser operation is marshalled onto the driver's dedicated thread: playwright's sync API runs a
+With ``browser.engine: camoufox``, each browser session drives through a ``CamoufoxDriver``
+(or, when a persistent per-bot profile is configured, a tab-scoped view over one shared driver) and
+every browser operation is marshalled onto the driver's dedicated thread: playwright's sync API runs a
 greenlet event loop bound to the thread that started it, and its objects are NOT thread-safe, so
 the driver is a thread plus a command queue and every public method is a closure executed there.
 
@@ -24,6 +25,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import logging
+import os
 import queue
 import threading
 from typing import Any, Callable, Optional
@@ -75,9 +77,12 @@ class CamoufoxDriver(BrowserDriver):
 
     def __init__(self, *, headless: bool = True, os_pin: Optional[str] = None, timeout: float = 20.0,
                  dialog_policy: str = _DIALOG_POLICY_MUST_RESPOND,
-                 dialog_timeout_s: float = _DEFAULT_DIALOG_TIMEOUT_S) -> None:
+                 dialog_timeout_s: float = _DEFAULT_DIALOG_TIMEOUT_S,
+                 user_data_dir: str = "") -> None:
         self._headless = headless
         self._os_pin = _host_os_pin() if os_pin is None else os_pin
+        # Persistent Firefox profile. Empty = the historical ephemeral Camoufox context.
+        self._user_data_dir = user_data_dir
         self._default_timeout = timeout
         self._dialog_policy = dialog_policy if dialog_policy in _VALID_DIALOG_POLICIES else _DIALOG_POLICY_MUST_RESPOND
         self._dialog_timeout_s = dialog_timeout_s if dialog_timeout_s > 0 else _DEFAULT_DIALOG_TIMEOUT_S
@@ -104,6 +109,10 @@ class CamoufoxDriver(BrowserDriver):
         self._current: Optional[str] = None
         self._frame_ids: dict[Any, str] = {}  # playwright Frame object -> minted id (connection-stable)
         self._frame_seq = 0
+        # Serializes one session's (attach + operation) pair against other sessions' pairs when
+        # several sessions share this browser. ``_invoke`` serializes individual calls; this lock
+        # closes the gap between choosing a target and running the operation on it.
+        self._session_lock = threading.RLock()
 
     # ── Lifecycle ────────────────────────────────────────────────────────────
 
@@ -189,6 +198,11 @@ class CamoufoxDriver(BrowserDriver):
         kwargs: dict[str, Any] = {"headless": self._headless}
         if self._os_pin:
             kwargs["os"] = self._os_pin
+        if self._user_data_dir:
+            # Camoufox persists only when BOTH are present: user_data_dir alone is ignored by the
+            # launcher's persistent-context path, which would silently give a throwaway profile.
+            kwargs["persistent_context"] = True
+            kwargs["user_data_dir"] = self._user_data_dir
         self._cm = Camoufox(**kwargs)
         self._browser_or_context = self._cm.__enter__()
         # Camoufox yields a persistent BrowserContext in current releases; duck-type both shapes so a
@@ -218,6 +232,48 @@ class CamoufoxDriver(BrowserDriver):
         if page is None or page.is_closed():
             raise DriverError("no target is attached; create_target or attach first")
         return page
+
+    def session_targets(self, owned: set[str]) -> list[TargetInfo]:
+        """Targets owned by one session view, plus popups its pages opened.
+
+        Runs on the driver thread. A page another session owns is never adopted.
+        """
+        def op() -> list[TargetInfo]:
+            self._prune_and_sync_pages()
+            owned_pages = {self._pages[tid] for tid in owned if tid in self._pages}
+            for target_id, page in list(self._pages.items()):
+                if target_id in owned:
+                    continue
+                try:
+                    opener = page.opener()
+                except Exception:  # health: allow BLE001 -- a fake/older Playwright without opener()
+                    opener = None
+                if opener is not None and opener in owned_pages:
+                    owned.add(target_id)
+                    owned_pages.add(page)
+            out = []
+            for target_id in sorted(owned):
+                page = self._pages.get(target_id)
+                if page is None or page.is_closed():
+                    continue
+                try:
+                    title = page.title()
+                except Exception:  # health: allow BLE001 -- a dying page still lists, without a title
+                    title = ""
+                out.append(TargetInfo(target_id=target_id, type="page",
+                                      url=str(page.url), title=title or ""))
+            return out
+        return self._invoke(op, None)
+
+    def _select_target(self, target_id: str) -> None:
+        """Bind the next engine operation to ``target_id`` (driver thread).
+
+        Called by a per-session view under ``_session_lock`` so a sibling session cannot move the
+        engine between this selection and the operation that follows it.
+        """
+        if target_id not in self._pages or self._pages[target_id].is_closed():
+            raise DriverError(f"unknown or closed target {target_id!r}")
+        self._current = target_id
 
     def _mint_id(self, page: Any) -> str:
         self._page_seq += 1
@@ -294,7 +350,7 @@ class CamoufoxDriver(BrowserDriver):
             dialog_id = f"cf-d-{self._dialog_seq}"
             entry = {"info": DialogInfo(dialog_id=dialog_id, type=kind, message=message, default_prompt=default),
                      "event": threading.Event(), "accept": False, "prompt_text": None,
-                     "resolved": False, "by": "", "dialog": dialog}
+                     "resolved": False, "by": "", "dialog": dialog, "target_id": target_id}
             self._pending_dialogs[dialog_id] = entry
         watchdog = threading.Timer(self._dialog_timeout_s, self._resolve_dialog,
                                    args=(dialog_id, False, None, "watchdog"))
@@ -343,6 +399,13 @@ class CamoufoxDriver(BrowserDriver):
         only ever guards plain Python state."""
         with self._dialogs_lock:
             return [entry["info"] for entry in self._pending_dialogs.values()]
+
+    def pending_dialogs_for(self, target_ids: set[str]) -> list[DialogInfo]:
+        """Parked dialogs on ``target_ids`` only. A shared per-bot browser has other sessions'
+        dialogs; a session's own dialog surface must not show or answer those."""
+        with self._dialogs_lock:
+            return [entry["info"] for entry in self._pending_dialogs.values()
+                    if entry.get("target_id") in target_ids]
 
     def current_target_id(self) -> Optional[str]:
         """The attached target id, or None. Cheap probe BYPASSING the command queue — a cross-thread
@@ -526,8 +589,26 @@ class CamoufoxDriver(BrowserDriver):
 # Camoufox runs in-process, so there is no child-process record file and no orphan reaper: a dead
 # Hermes takes the driver threads with it, and a live one reaps sessions through the janitor.
 
-_drivers: dict[str, CamoufoxDriver] = {}
+_drivers: dict[str, Any] = {}  # session name -> CamoufoxDriver (ephemeral) or CamoufoxDriverView
 _drivers_lock = threading.Lock()
+# One persistent Camoufox engine per profile DIRECTORY, shared by every session using it. Firefox's
+# profile lock makes concurrent independent persistent contexts on one dir unsafe; one engine owns
+# the profile and each session drives through its own tab-scoped view. Different dirs (different
+# bots) have different entries and launch/drive concurrently. The engine stops when the last
+# session's view releases it. Keying by the dir (not the home) also keeps two profiles that
+# explicitly pin the SAME browser.user_data_dir on one engine, exactly like the Chromium launcher's
+# shared-profile behavior — never two Firefoxes on one profile.
+_profile_engines: dict[str, CamoufoxDriver] = {}
+_profile_engine_refs: dict[str, int] = {}
+_session_engine_keys: dict[str, str] = {}
+# Held only across the slow first launch for one (home, profile dir). A global lock would make bot
+# A's launch block bot B's, which is exactly the cross-profile parallelism requirement.
+_profile_launch_locks: dict[str, threading.Lock] = {}
+
+
+def _profile_launch_lock(key: str) -> threading.Lock:
+    with _drivers_lock:
+        return _profile_launch_locks.setdefault(key, threading.Lock())
 
 
 def using_camoufox_engine() -> bool:
@@ -536,62 +617,140 @@ def using_camoufox_engine() -> bool:
     return get_browser_engine() == "camoufox"
 
 
-def launch_camoufox(session_name: str, *, headless: bool = True) -> tuple[Optional[CamoufoxDriver], Optional[str]]:
-    """Start a Camoufox driver for ``session_name``; ``(driver, None)`` once the browser is up,
-    else ``(None, error)``. Never raises. Dialog handling follows the same
-    ``browser.dialog_policy`` / ``browser.dialog_timeout_s`` config the CDP supervisor reads."""
-    if not camoufox_available():
-        return None, ("browser.engine is 'camoufox' but the camoufox package is not installed. "
-                      f"Install it with `{_CAMOUFOX_PACKAGE_HINT}` (the first fetch downloads ~1.3 GB), "
-                      "or set browser.engine to auto.")
+def _new_engine(*, headless: bool, user_data_dir: str) -> tuple[Optional[CamoufoxDriver], Optional[str]]:
     try:
         from browser.session_cdp import get_dialog_policy_config
         policy, timeout_s = get_dialog_policy_config()
     except Exception:  # health: allow BLE001 -- a config read failure must not block a launch
         policy, timeout_s = _DIALOG_POLICY_MUST_RESPOND, _DEFAULT_DIALOG_TIMEOUT_S
-    driver = CamoufoxDriver(headless=headless, dialog_policy=policy, dialog_timeout_s=timeout_s)
+    kwargs = {"user_data_dir": user_data_dir} if user_data_dir else {}
+    driver = CamoufoxDriver(headless=headless, dialog_policy=policy, dialog_timeout_s=timeout_s, **kwargs)
     try:
         driver.start()
     except Exception as exc:  # health: allow BLE001 -- a launch failure is reported as the session error
         driver.stop()
         return None, f"camoufox could not be started: {exc}"
-    with _drivers_lock:
-        _drivers[session_name] = driver
-    logger.info("Started camoufox driver for session %s", session_name)
     return driver, None
 
 
-def get_driver(session_name: str) -> Optional[CamoufoxDriver]:
+def _persistent_view(session_name: str, *, headless: bool,
+                     user_data_dir: str) -> tuple[Optional[Any], Optional[str]]:
+    """Create/join the profile's engine and return this session's tab-scoped view."""
+    from browser.camoufox_views import CamoufoxDriverView
+    # Same canonical key for the same dir (case/relative spelling included), so an explicit
+    # user_data_dir shared by two profiles never gets two Firefox engines on one profile.
+    profile_key = os.path.normcase(os.path.abspath(os.path.expanduser(user_data_dir)))
+    with _profile_launch_lock(profile_key):
+        with _drivers_lock:
+            existing = _drivers.get(session_name)
+            if existing is not None:
+                return existing, None
+            engine = _profile_engines.get(profile_key)
+            if engine is not None and not engine.is_alive():
+                _profile_engines.pop(profile_key, None)
+                _profile_engine_refs.pop(profile_key, None)
+                for name, key in list(_session_engine_keys.items()):
+                    if key == profile_key:
+                        _session_engine_keys.pop(name, None)
+                        _drivers.pop(name, None)
+                engine = None
+        if engine is None:
+            engine, err = _new_engine(headless=headless, user_data_dir=user_data_dir)
+            if engine is None:
+                return None, err
+            with _drivers_lock:
+                _profile_engines[profile_key] = engine
+                _profile_engine_refs[profile_key] = 0
+        view = CamoufoxDriverView(engine)
+        with _drivers_lock:
+            _profile_engine_refs[profile_key] = _profile_engine_refs.get(profile_key, 0) + 1
+            _session_engine_keys[session_name] = profile_key
+            _drivers[session_name] = view
+        logger.info("Started camoufox view for session %s on profile %s", session_name, user_data_dir)
+        return view, None
+
+
+def launch_camoufox(session_name: str, *, headless: bool = True,
+                    user_data_dir: str = "") -> tuple[Optional[Any], Optional[str]]:
+    """Start (or join) a Camoufox driver for ``session_name``; ``(driver, None)`` once the browser
+    is up, else ``(None, error)``. Never raises. Dialog handling follows the same
+    ``browser.dialog_policy`` / ``browser.dialog_timeout_s`` config the CDP supervisor reads.
+
+    ``user_data_dir`` empty = the legacy one-ephemeral-driver-per-session behavior. A non-empty dir
+    is the bot's persistent identity: every session of that profile shares ONE engine (Firefox
+    cannot open two persistent contexts on one profile dir), while each session gets its own
+    tab-scoped view. Same-profile launches serialize on a per-profile lock only for the launch;
+    different profiles launch and drive concurrently.
+    """
+    if not camoufox_available():
+        return None, ("browser.engine is 'camoufox' but the camoufox package is not installed. "
+                      f"Install it with `{_CAMOUFOX_PACKAGE_HINT}` (the first fetch downloads ~1.3 GB), "
+                      "or set browser.engine to auto.")
+    if not user_data_dir:
+        with _drivers_lock:
+            existing = _drivers.get(session_name)
+            if existing is not None:
+                return existing, None
+        engine, err = _new_engine(headless=headless, user_data_dir="")
+        if engine is not None:
+            with _drivers_lock:
+                _drivers[session_name] = engine
+            logger.info("Started camoufox driver for session %s", session_name)
+        return engine, err
+    return _persistent_view(session_name, headless=headless, user_data_dir=user_data_dir)
+
+
+def get_driver(session_name: str) -> Optional[Any]:
     with _drivers_lock:
         return _drivers.get(session_name)
 
 
 def stop_camoufox(session_name: str) -> None:
-    """Stop the driver for ``session_name`` (and with it the browser) and drop it from the registry."""
+    """Release ``session_name``'s driver/view. An ephemeral driver stops immediately; a persistent
+    per-profile engine stops only after its last session releases it."""
     with _drivers_lock:
         driver = _drivers.pop(session_name, None)
-    if driver is not None:
-        driver.stop()
-        logger.debug("Stopped camoufox driver for session %s", session_name)
+        profile_key = _session_engine_keys.pop(session_name, None)
+        if profile_key is None:
+            stop_engine = driver
+        else:
+            refs = _profile_engine_refs.get(profile_key, 0) - 1
+            if refs > 0:
+                _profile_engine_refs[profile_key] = refs
+                return
+            _profile_engine_refs.pop(profile_key, None)
+            stop_engine = _profile_engines.pop(profile_key, None)
+            if stop_engine is None and driver is not None:
+                stop_engine = getattr(driver, "_engine", None)
+    if stop_engine is not None:
+        try:
+            stop_engine.stop()
+        except Exception as exc:  # health: allow BLE001 -- teardown must never abort
+            logger.debug("camoufox stop failed for %s: %s", session_name, exc)
+        else:
+            logger.debug("Stopped camoufox driver for session %s", session_name)
 
 
 def stop_all_camoufox() -> None:
-    """Stop every driver this process started. Idempotent; safe from atexit."""
+    """Stop every engine this process started. Idempotent; safe from atexit."""
     with _drivers_lock:
-        names = list(_drivers)
-    for name in names:
+        engines = list(_profile_engines.values())
+        engines += [d for d in _drivers.values() if not hasattr(d, "_engine")]
+        engines += [d._engine for d in _drivers.values() if hasattr(d, "_engine")]
+        _drivers.clear()
+        _profile_engines.clear()
+        _profile_engine_refs.clear()
+        _session_engine_keys.clear()
+    seen = set()
+    for engine in engines:
+        if id(engine) in seen:
+            continue
+        seen.add(id(engine))
         try:
-            stop_camoufox(name)
+            engine.stop()
         except Exception as exc:  # health: allow BLE001 -- one stop failure must not skip the rest
-            logger.debug("camoufox stop failed for %s: %s", name, exc)
+            logger.debug("camoufox stop failed: %s", exc)
 
-
-# ── Task → driver association ────────────────────────────────────────────────
-# ``browser_dialog`` is handed a task id, never a session name — the same shape as the CDP world,
-# where one supervisor registers per task. The association is written where task and driver meet
-# (``browser_exec``'s driver dispatch) and reads as last-exec-wins: the dialog blocking the model
-# lives in the browser the model is currently driving. Entries are pruned lazily — a dead driver
-# answers honestly through the normal error path and the next exec refreshes the mapping.
 
 _task_drivers: dict[str, CamoufoxDriver] = {}
 _task_drivers_lock = threading.Lock()

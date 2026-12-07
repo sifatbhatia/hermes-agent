@@ -109,9 +109,10 @@ def executable_path() -> str:
     return browser_cfg("executable_path", "", lambda v: str(v or "").strip())
 
 
-def user_data_dir() -> str:
-    """``browser.user_data_dir``: a persistent profile every session shares ("" = fresh per session).
-    ``~`` expands; a relative path is anchored at this profile's HERMES_HOME."""
+def configured_user_data_dir() -> str:
+    """``browser.user_data_dir`` alone: a persistent profile every session shares.
+    ``""`` = none configured. ``~`` expands; a relative path is anchored at the active profile's
+    HERMES_HOME. This is the EXPLICIT override; :func:`user_data_dir` adds the per-bot default."""
     import os
     raw = browser_cfg("user_data_dir", "", lambda v: str(v or "").strip())
     if not raw:
@@ -121,6 +122,36 @@ def user_data_dir() -> str:
         return raw
     from hermes_constants import get_hermes_home
     return str(get_hermes_home() / raw)
+
+
+def user_data_dir() -> str:
+    """The effective persistent browser profile directory for this profile.
+
+    Explicit ``browser.user_data_dir`` wins. Otherwise, when ``browser.per_bot_profile`` is on
+    (the default), every bot gets its own ``<HERMES_HOME>/browser`` identity, including the
+    default profile. ``browser.per_bot_profile: false`` returns "" and restores the historical
+    fresh-throwaway-profile-per-session behavior.
+
+    Cached through the same per-home ``_memo`` slot as the other config-derived browser knobs:
+    one profile can never reuse another's directory and ``reset_caches`` invalidates it."""
+    return _memo("user_data_dir", _resolve_user_data_dir)
+
+
+def _resolve_user_data_dir() -> str:
+    configured = configured_user_data_dir()
+    if configured:
+        return configured
+    if not per_bot_profile():
+        return ""
+    from hermes_constants import get_hermes_home
+    from browser.desktop_profile import PROFILE_BROWSER_DIRNAME
+    return str(get_hermes_home() / PROFILE_BROWSER_DIRNAME)
+
+
+def per_bot_profile() -> bool:
+    """``browser.per_bot_profile`` (default True): bot-owned sessions use a per-profile
+    persistent browser identity. Read through the same profile-scoped memo as ``user_data_dir``."""
+    return _memo("per_bot_profile", lambda: browser_cfg("per_bot_profile", True, _truthy))
 
 
 def get_browser_engine() -> str:
