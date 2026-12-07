@@ -161,7 +161,7 @@ class TestTargetLifecycle:
             driver.stop()
 
     def test_list_targets_maps_target_infos(self, endpoint):
-        fake, url = endpoint
+        _fake, url = endpoint
         driver = _started_driver(url)
         try:
             driver.create_target("https://example.com/x")
@@ -274,7 +274,7 @@ class TestWireRobustness:
             driver.stop()
 
     def test_operations_before_attach_raise(self, endpoint):
-        fake, url = endpoint
+        _fake, url = endpoint
         driver = _started_driver(url)
         try:
             with pytest.raises(DriverError, match="no target"):

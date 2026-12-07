@@ -135,7 +135,7 @@ def release_session_backend(cache_key: str, session_info: dict[str, Any]) -> Non
         from browser.lightpanda import stop_lightpanda
         stop_lightpanda(session_info.get("session_name", ""))
     if features.get("camoufox"):
-        from browser.session_camoufox import stop_camoufox
+        from browser.session_camoufox import stop_camoufox  # health: allow PLC0415 -- optional-extra engine registry
         stop_camoufox(session_info.get("session_name", ""))
     launcher_key = session_info.get("launcher_key")
     if not launcher_key or _launcher_key_in_use(launcher_key, session_info):
@@ -236,7 +236,7 @@ def cleanup_all_browsers() -> None:
     _best_effort("Lightpanda stop", _stop_lightpanda)
 
     def _stop_camoufox():
-        from browser.session_camoufox import stop_all_camoufox
+        from browser.session_camoufox import stop_all_camoufox  # health: allow PLC0415 -- optional-extra engine registry
         stop_all_camoufox()
     _best_effort("Camoufox stop", _stop_camoufox)
     from browser.session_cloud import reset_caches

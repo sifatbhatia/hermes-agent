@@ -15,9 +15,9 @@ must have a driver-shaped answer instead.
   ``Page.captureScreenshot``)
 - browser-level cookies (``Storage.getCookies``)
 - the dialog / frame event surface (``Page.javascriptDialog*``, ``Page.frame*``) as query + respond
-  operations. These are the seam the CDP supervisor will eventually be ported behind; BOTH backends
-  raise ``NotImplementedError`` for them in this slice, so no half-built event translation is wired
-  in without a consumer.
+  operations, implemented Camoufox-side (slice 3: parked dialogs with the supervisor's policy
+  semantics, live frame walks). The CDP backend deliberately keeps raising ``NotImplementedError``
+  here — see the surface's comment block for why the supervisor remains its only CDP owner.
 
 Semantics a backend must honor:
 
@@ -166,8 +166,16 @@ class BrowserDriver(ABC):
         )
 
     # ── Dialog / frame event surface ─────────────────────────────────────────
-    # Not abstract: both backends raise for these in this slice. The ABC documents the seam —
-    # overriding is opting into the event translation, never a requirement for a working driver.
+    # Not abstract: overriding is opting into the event translation, never a requirement for a
+    # working driver. Implemented Camoufox-side (slice 3) — the Playwright backend parks dialogs
+    # and walks frames natively. Deliberately NOT implemented on the CDP driver: on CDP browsers
+    # this surface is owned by browser.supervisor.CDPSupervisor, whose always-running event loop is
+    # what makes capture reliable. The CDP driver is a serialized request/response client with no
+    # background reader — events would only be noticed mid-round-trip — and a dialog blocks the
+    # very connection the answer must travel on, so a correct implementation needs either a second
+    # connection or a reader thread: a redesign of a byte-for-byte-preserved component duplicating
+    # what the supervisor already does. On a CDP session the answer to "who handles dialogs" stays
+    # "the supervisor", full stop.
 
     def pending_dialogs(self) -> list[DialogInfo]:
         """JavaScript dialogs currently open on the attached target."""

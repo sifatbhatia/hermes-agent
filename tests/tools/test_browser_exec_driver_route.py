@@ -14,7 +14,7 @@ from unittest.mock import patch
 import pytest
 
 from browser.driver import BrowserDriver, DriverError, TargetInfo
-from browser.driver_exec import run_exec  # noqa: F401  (surface import check)
+from browser.driver_exec import run_exec
 from tools import browser_use_cli as bu_cli
 
 
@@ -84,7 +84,7 @@ def route_env(monkeypatch, tmp_path):
     """Neutral browser_exec routing: no cloud, no CDP override, no real profile, no fencing."""
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
     monkeypatch.setattr(bu_cli, "_find_cli", lambda: ["fake-cli"])
-    monkeypatch.setattr(bu_cli, "_base_subprocess_env", lambda: {})
+    monkeypatch.setattr(bu_cli, "_base_subprocess_env", dict)
     monkeypatch.setattr("browser.session_cdp.get_cdp_override", lambda: "")
     monkeypatch.setattr("browser.session_cdp.get_cdp_override_raw", lambda: "")
     monkeypatch.setattr("browser.session_cloud.get_cloud_provider", lambda: None)
@@ -133,6 +133,19 @@ class TestDriverBackedRoute:
         result = json.loads(bu_cli.browser_exec("print(1)", task_id="t"))
         assert "error" in result or result.get("success") is False
         assert "gone" in json.dumps(result).lower()
+
+    def test_exec_registers_the_task_driver_association(self, route_env, monkeypatch):
+        """browser_dialog finds the task's browser through this: the exec dispatch is where
+        task and driver meet, so it is where the association is written."""
+        monkeypatch.setattr("browser.session.get_session_info",
+                            lambda key: _camoufox_session())
+        driver = _MiniDriver()
+        monkeypatch.setattr("browser.session_camoufox.get_driver", lambda name: driver)
+        registered = {}
+        monkeypatch.setattr("browser.session_camoufox.register_task_driver",
+                            lambda task_id, d: registered.update({task_id: d}))
+        bu_cli.browser_exec("print(1)", task_id="task-abc")
+        assert registered.get("task-abc") is driver
 
 
 class TestCdpRouteUnchanged:

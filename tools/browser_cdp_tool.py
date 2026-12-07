@@ -397,7 +397,7 @@ def browser_cdp(method: str, params: Optional[dict[str, Any]] = None, target_id:
     endpoint = _resolve_cdp_endpoint()
     if not endpoint:
         try:
-            from browser.session_camoufox import using_camoufox_engine
+            from browser.session_camoufox import using_camoufox_engine  # health: allow PLC0415 -- optional-extra engine probe; imported only on the error path
             camoufox_engine = using_camoufox_engine()
         except Exception:  # health: allow BLE001 -- the honest hint must never break the error path
             camoufox_engine = False

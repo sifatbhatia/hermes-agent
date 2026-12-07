@@ -623,19 +623,69 @@ def _run_cli_killing_process_group(cmd, code, env, timeout):
     return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
 
-def _run_driver_exec(session_name: str, code: str, workspace: Optional[str], timeout: int):
+def _run_driver_exec(session_name: str, code: str, workspace: Optional[str], timeout: int,
+                     task_id: Optional[str] = None):
     """In-process transport for a driver-backed (Camoufox) session: the same exec contract as the
     subprocess — a fresh interpreter state, stdout/stderr capture, exit code — over the session's
     driver instead of the harness daemon. There is no OS process to own or kill: the driver is
     owned by the session layer, and a timeout simply outlives the (daemon-thread) exec."""
-    from browser.driver_exec import run_exec
-    from browser.session_camoufox import get_driver
+    from browser.driver_exec import run_exec  # health: allow PLC0415 -- driver transport is only imported when a driver-backed session is driven
+    from browser.session_camoufox import get_driver, register_task_driver  # health: allow PLC0415 -- optional-extra engine registry
     driver = get_driver(session_name)
     if driver is None or not driver.is_alive():
         raise RuntimeError(
             "the Camoufox browser for this session is gone (crashed or reaped). Retry — the session "
             "layer starts a fresh one — or set browser.engine to auto for the packaged Chromium.")
+    register_task_driver(task_id or "default", driver)  # browser_dialog finds the task's browser here
     return run_exec(driver, code, workspace=workspace, timeout_s=timeout)
+
+
+def _dispatch_driver_exec(driver_session: str, code: str, workspace: Optional[str], timeout: int,
+                          task_id: Optional[str]) -> dict[str, Any]:
+    """The in-process dispatch branch of ``browser_exec``: no daemon to register or own (the driver is
+    the session layer's), no CDP supervisor to attach (dialogs are the driver's own surface; the vault
+    autofill channel is the remaining documented gap), no process to kill."""
+    from tools.registry import tool_error  # health: allow PLC0415 -- mirrors browser_exec's own lazy binding beside it
+    try:
+        outcome = _run_driver_exec(driver_session, code, workspace, timeout, task_id=task_id)
+    except RuntimeError as e:  # the driver is gone — the exec itself reports as stderr+exit 1
+        return {"error_result": tool_error(str(e))}
+    if outcome.timed_out:
+        return {"error_result": tool_error(
+            f"browser-use exec timed out after {timeout}s. The in-process exec may still be "
+            f"running against the browser; retry with a larger timeout_s (max {_MAX_TIMEOUT_S}), "
+            "or split the work into several calls that append to workspace files — anything "
+            "already written to the workspace is preserved."
+        )}
+    return {"proc": outcome}
+
+
+def _dispatch_subprocess_exec(env: dict, cmd: list, code: str, timeout: int,
+                              task_id: Optional[str]) -> dict[str, Any]:
+    """The harness-subprocess dispatch branch of ``browser_exec``: attach the vault supervisor,
+    register the daemon for ownership, run the CLI killing its process group on timeout."""
+    from tools.registry import tool_error  # health: allow PLC0415 -- mirrors browser_exec's own lazy binding beside it
+    _attach_vault_supervisor(env, task_id)
+    with _driven_daemons_lock:
+        daemon = daemon_identity(env)
+        _driven_daemons[daemon] = hermes_home_key()
+    # The first call starts the daemon and may run long (navigation, user code): own it as soon as
+    # it publishes its pid, so a Hermes killed mid-call takes it along (the call's end owns it too).
+    from agent.periodic_scheduler import schedule  # health: allow PLC0415 -- heavy module, only needed on the subprocess dispatch path
+    owning = schedule(lambda: _own_harness_daemon_until_owned(env), _OWN_DURING_CALL_S)
+    try:
+        return {"proc": _run_cli_killing_process_group(cmd, code, env, timeout)}
+    except subprocess.TimeoutExpired:
+        return {"error_result": tool_error(
+            f"browser-use exec timed out after {timeout}s. The daemon may still be working; retry "
+            f"with a larger timeout_s (max {_MAX_TIMEOUT_S}), or split the work into several calls that "
+            "append to workspace files — anything already written to the workspace is preserved."
+        )}
+    except OSError as e:
+        return {"error_result": tool_error(f"Failed to launch browser-use CLI: {e}")}
+    finally:
+        owning.cancel(wait=5)  # an in-flight check finishes before the post-call one runs
+        _record_driven_tab(env, task_id)  # only a call that ran: the supervisor is this call's browser's
 
 
 # How often a running browser_exec re-checks for the daemon its first call starts.
@@ -874,41 +924,8 @@ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT
 
     def dispatch() -> dict[str, Any]:
         if driver_session is not None:
-            # In-process transport: no daemon to register or own (the driver is the session
-            # layer's), no CDP supervisor to attach (a documented gap), no process to kill.
-            try:
-                outcome = _run_driver_exec(driver_session, code, workspace, timeout)
-            except RuntimeError as e:  # the driver is gone — the exec itself reports as stderr+exit 1
-                return {"error_result": tool_error(str(e))}
-            if outcome.timed_out:
-                return {"error_result": tool_error(
-                    f"browser-use exec timed out after {timeout}s. The in-process exec may still be "
-                    f"running against the browser; retry with a larger timeout_s (max {_MAX_TIMEOUT_S}), "
-                    "or split the work into several calls that append to workspace files — anything "
-                    "already written to the workspace is preserved."
-                )}
-            return {"proc": outcome}
-        _attach_vault_supervisor(env, task_id)
-        with _driven_daemons_lock:
-            daemon = daemon_identity(env)
-            _driven_daemons[daemon] = hermes_home_key()
-        # The first call starts the daemon and may run long (navigation, user code): own it as soon as
-        # it publishes its pid, so a Hermes killed mid-call takes it along (the call's end owns it too).
-        from agent.periodic_scheduler import schedule
-        owning = schedule(lambda: _own_harness_daemon_until_owned(env), _OWN_DURING_CALL_S)
-        try:
-            return {"proc": _run_cli_killing_process_group(cmd, code, env, timeout)}
-        except subprocess.TimeoutExpired:
-            return {"error_result": tool_error(
-                f"browser-use exec timed out after {timeout}s. The daemon may still be working; retry "
-                f"with a larger timeout_s (max {_MAX_TIMEOUT_S}), or split the work into several calls that "
-                "append to workspace files — anything already written to the workspace is preserved."
-            )}
-        except OSError as e:
-            return {"error_result": tool_error(f"Failed to launch browser-use CLI: {e}")}
-        finally:
-            owning.cancel(wait=5)  # an in-flight check finishes before the post-call one runs
-            _record_driven_tab(env, task_id)  # only a call that ran: the supervisor is this call's browser's
+            return _dispatch_driver_exec(driver_session, code, workspace, timeout, task_id)
+        return _dispatch_subprocess_exec(env, cmd, code, timeout, task_id)
 
     if bot_desktop_browser:
         from browser.session import run_fenced

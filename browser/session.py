@@ -232,10 +232,10 @@ def _create_camoufox_session(cache_key: str) -> dict[str, Any]:
     """Camoufox session: a stealth Firefox driven in-process through Playwright, registered under the
     session name (``browser.session_camoufox.get_driver``). There is NO ``cdp_url`` — Camoufox speaks
     no CDP — so ``browser_exec``'s harness, the CDP supervisor and ``browser_cdp`` cannot serve it."""
-    from browser.session_camoufox import launch_camoufox
-    from browser.session_cloud import is_headed_mode
+    from browser.session_camoufox import launch_camoufox  # health: allow PLC0415 -- optional-extra engine: top-level import would probe it for every user
+    from browser.session_cloud import is_headed_mode  # health: allow PLC0415 -- mirrors the lightpanda lazy-import seam beside it
     info = _session_record("cf", None, {"local": True, "camoufox": True})
-    driver, err = launch_camoufox(info["session_name"], headless=not is_headed_mode())
+    _driver, err = launch_camoufox(info["session_name"], headless=not is_headed_mode())
     if err:
         raise RuntimeError(err)
     logger.info("Created Camoufox session %s for %s", info["session_name"], cache_key)
@@ -261,8 +261,8 @@ def _create_local_session(cache_key: str, allow_real_profile: bool = True) -> di
             return info
     # Engine dispatch goes through each engine's predicate (lazily imported so the lookup happens
     # where tests and ops patching expect it), chromium the default when no engine claims the session.
-    from browser.lightpanda import using_lightpanda_engine
-    from browser.session_camoufox import using_camoufox_engine
+    from browser.lightpanda import using_lightpanda_engine  # health: allow PLC0415 -- deliberate lazy seam: tests and ops patching expect the lookup here
+    from browser.session_camoufox import using_camoufox_engine  # health: allow PLC0415 -- same lazy engine-dispatch seam
     engine_dispatch = (
         (using_lightpanda_engine, _create_lightpanda_session),
         (using_camoufox_engine, _create_camoufox_session),
@@ -330,7 +330,7 @@ def _backend_dead(session_info: dict[str, Any]) -> bool:
         server = get_server(session_info.get("session_name", ""))
         return server is None or not server.is_alive()
     if features.get("camoufox"):
-        from browser.session_camoufox import get_driver
+        from browser.session_camoufox import get_driver  # health: allow PLC0415 -- optional-extra engine registry
         driver = get_driver(session_info.get("session_name", ""))
         # Cheap liveness only (the driver thread): a wedged browser whose thread still answers its
         # queue is not detected here — the first operation's timeout is what surfaces that.

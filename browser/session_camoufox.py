@@ -13,10 +13,11 @@ Proven facts (see the frange-perf branch history):
 - First ``camoufox fetch`` downloads ~1.3 GB; the binary cache lives outside the repo.
 
 Probed on this host: webdriver false, realistic plugins/mimeTypes/hardwareConcurrency, 1920x1080
-screen, GPU-passed WebGL. Not yet proven: downloads, dialogs, frame tracking — the pieces
-``supervisor_*`` watches over CDP events today. Camoufox has NO CDP endpoint, so a session on it
-carries no ``cdp_url``: ``browser_exec`` (which drives the CDP-only browser-harness), the CDP
-supervisor and the raw ``browser_cdp`` passthrough cannot serve it yet — see the package docs.
+screen, GPU-passed WebGL, and (slice 3) dialogs — captured through ``page.on("dialog")`` with the
+CDP supervisor's policy semantics — and live frame trees. Not yet proven: downloads. Camoufox has
+NO CDP endpoint, so a session on it carries no ``cdp_url``: the CDP supervisor and the raw
+``browser_cdp`` passthrough cannot serve it (``browser_exec`` runs in-process over this driver —
+see the package docs), and the vault autofill channel is the remaining gap.
 """
 
 from __future__ import annotations
@@ -27,7 +28,7 @@ import queue
 import threading
 from typing import Any, Callable, Optional
 
-from browser.driver import BrowserDriver, DriverError, TargetInfo
+from browser.driver import BrowserDriver, DialogInfo, DriverError, TargetInfo
 
 logger = logging.getLogger(__name__)
 
@@ -36,13 +37,22 @@ _CAMOUFOX_PACKAGE_HINT = "pip install camoufox && python -m camoufox fetch"
 _START_TIMEOUT_S = 60.0  # first launch may unpack the fetched browser; the download itself is manual
 _STOP_JOIN_TIMEOUT_S = 15.0
 
+# Dialog policy values mirror browser.supervisor_dialogs exactly — same config keys, same semantics,
+# so browser.dialog_policy means one thing regardless of engine.
+_DIALOG_POLICY_MUST_RESPOND = "must_respond"
+_DIALOG_POLICY_AUTO_DISMISS = "auto_dismiss"
+_DIALOG_POLICY_AUTO_ACCEPT = "auto_accept"
+_VALID_DIALOG_POLICIES = frozenset(
+    {_DIALOG_POLICY_MUST_RESPOND, _DIALOG_POLICY_AUTO_DISMISS, _DIALOG_POLICY_AUTO_ACCEPT})
+_DEFAULT_DIALOG_TIMEOUT_S = 300.0
+
 
 def camoufox_available() -> bool:
     """Cheap availability probe: the package imports. The browser binary is fetched lazily on
     first launch (``camoufox fetch``), so presence here is necessary but not sufficient — the
     launch thread surfaces a fetch failure as its own error."""
     try:
-        import camoufox  # noqa: F401
+        import camoufox
         return True
     except ImportError:
         return False
@@ -63,15 +73,28 @@ class CamoufoxDriver(BrowserDriver):
     object.
     """
 
-    def __init__(self, *, headless: bool = True, os_pin: Optional[str] = None, timeout: float = 20.0) -> None:
+    def __init__(self, *, headless: bool = True, os_pin: Optional[str] = None, timeout: float = 20.0,
+                 dialog_policy: str = _DIALOG_POLICY_MUST_RESPOND,
+                 dialog_timeout_s: float = _DEFAULT_DIALOG_TIMEOUT_S) -> None:
         self._headless = headless
         self._os_pin = _host_os_pin() if os_pin is None else os_pin
         self._default_timeout = timeout
-        self._queue: "queue.Queue[Optional[tuple[Callable[[], Any], concurrent.futures.Future]]]" = queue.Queue()
+        self._dialog_policy = dialog_policy if dialog_policy in _VALID_DIALOG_POLICIES else _DIALOG_POLICY_MUST_RESPOND
+        self._dialog_timeout_s = dialog_timeout_s if dialog_timeout_s > 0 else _DEFAULT_DIALOG_TIMEOUT_S
+        self._queue: queue.Queue[Optional[tuple[Callable[[], Any], concurrent.futures.Future]]] = queue.Queue()
         self._thread: Optional[threading.Thread] = None
         self._ready = threading.Event()
         self._boot_error: Optional[BaseException] = None
         self._stop_requested = False
+        # ── Dialog state: the handler writes it on the driver thread, foreign threads answer through
+        # it. EVERYTHING under the lock is plain Python — a responder never touches a playwright object,
+        # so the answer path works even while the driver thread is parked inside a dialog-blocked call.
+        self._dialogs_lock = threading.Lock()
+        self._dialog_seq = 0
+        # dialog_id -> {"info": DialogInfo, "event": Event, "accept": bool, "prompt_text": str|None,
+        #               "resolved": bool, "by": str} — ``dialog`` (the playwright object) is in there too
+        # but is only ever used on the driver thread, inside the handler that parked it.
+        self._pending_dialogs: dict[str, dict[str, Any]] = {}
         # ── Driver-thread-confined state below: never touched off-thread. ──
         self._cm: Any = None
         self._browser_or_context: Any = None
@@ -79,6 +102,8 @@ class CamoufoxDriver(BrowserDriver):
         self._pages: dict[str, Any] = {}  # driver-minted target id -> playwright Page
         self._page_seq = 0
         self._current: Optional[str] = None
+        self._frame_ids: dict[Any, str] = {}  # playwright Frame object -> minted id (connection-stable)
+        self._frame_seq = 0
 
     # ── Lifecycle ────────────────────────────────────────────────────────────
 
@@ -95,6 +120,10 @@ class CamoufoxDriver(BrowserDriver):
 
     def stop(self) -> None:
         self._stop_requested = True
+        # Release parked dialog handlers FIRST: a handler waiting on its answer event blocks the
+        # driver thread, so the sentinel below would never be processed and teardown would hang.
+        # The release is pure Python signaling, safe from this thread.
+        self._release_all_dialogs("driver_stop")
         thread = self._thread
         if thread is not None and thread.is_alive():
             self._queue.put(None)  # shutdown sentinel, processed after already-queued operations
@@ -136,7 +165,7 @@ class CamoufoxDriver(BrowserDriver):
         ``Camoufox.__exit__`` must run on the thread whose greenlet loop started the browser."""
         try:
             self._boot()
-        except BaseException as exc:  # surfaces on the caller thread, never lost in the greenlet
+        except BaseException as exc:  # health: allow BLE001 -- deliberate boundary: boot failures cross to the caller thread as boot_error, never lost in the greenlet
             self._boot_error = exc
             self._ready.set()
             self._teardown()
@@ -149,7 +178,7 @@ class CamoufoxDriver(BrowserDriver):
             op, fut = item
             try:
                 fut.set_result(op())
-            except BaseException as exc:
+            except BaseException as exc:  # health: allow BLE001 -- deliberate boundary: every operation failure crosses the queue as the future's exception
                 fut.set_exception(exc)
         self._teardown()
 
@@ -194,6 +223,10 @@ class CamoufoxDriver(BrowserDriver):
         self._page_seq += 1
         target_id = f"cf-{self._page_seq}"
         self._pages[target_id] = page
+        try:
+            page.on("dialog", lambda dialog, tid=target_id: self._on_dialog(dialog, tid))
+        except Exception as exc:  # health: allow BLE001 -- a page dying mid-registration is not fatal
+            logger.debug("dialog listener registration failed on %s: %s", target_id, exc)
         return target_id
 
     def _prune_and_sync_pages(self) -> None:
@@ -228,6 +261,133 @@ class CamoufoxDriver(BrowserDriver):
             self._current = None
         if page is not None and not page.is_closed():
             page.close()
+
+    # ── Dialog capture ───────────────────────────────────────────────────────
+    # Proven on the real browser (frange-perf slice-3 probes): playwright auto-dismisses a dialog
+    # with no listener; with one, the dialog stays open and page JS freezes behind it. The handler
+    # fires ON THE DRIVER THREAD inside whichever operation is in flight (sync-playwright events
+    # only dispatch while the thread is inside a playwright call, so an unsolicited dialog is
+    # delivered by the next operation — never while the driver sits idle). The handler may answer
+    # the dialog itself re-entrantly, and a foreign thread can supply the answer through pure-Python
+    # state. Those facts make the CDP supervisor's shape portable: the handler IS the out-of-band
+    # answerer. ``must_respond`` parks it on an Event; ``browser_dialog`` (or the watchdog, or
+    # stop()) resolves the entry without any playwright contact, so the answer lands even though
+    # the driver thread — and with it the whole command queue — is blocked inside the
+    # dialog-triggering operation.
+
+    def _on_dialog(self, dialog: Any, target_id: str) -> None:
+        """Playwright dialog handler; runs on the driver thread inside the in-flight operation."""
+        try:
+            kind = str(dialog.type)
+            message = str(dialog.message)
+            default = str(dialog.default_value or "")
+        except Exception as exc:  # health: allow BLE001 -- a dying dialog object leaves nothing to park
+            logger.debug("dialog on %s died before capture: %s", target_id, exc)
+            return
+        auto = {_DIALOG_POLICY_AUTO_DISMISS: (False, None),
+                _DIALOG_POLICY_AUTO_ACCEPT: (True, default)}.get(self._dialog_policy)
+        if auto is not None:
+            self._answer_dialog_object(dialog, accept=auto[0], prompt_text=auto[1])
+            return
+        with self._dialogs_lock:
+            self._dialog_seq += 1
+            dialog_id = f"cf-d-{self._dialog_seq}"
+            entry = {"info": DialogInfo(dialog_id=dialog_id, type=kind, message=message, default_prompt=default),
+                     "event": threading.Event(), "accept": False, "prompt_text": None,
+                     "resolved": False, "by": "", "dialog": dialog}
+            self._pending_dialogs[dialog_id] = entry
+        watchdog = threading.Timer(self._dialog_timeout_s, self._resolve_dialog,
+                                   args=(dialog_id, False, None, "watchdog"))
+        watchdog.daemon = True
+        watchdog.start()
+        logger.info("camoufox dialog %s (%s) parked on %s — awaiting browser_dialog or the %gs watchdog",
+                    dialog_id, kind, target_id, self._dialog_timeout_s)
+        entry["event"].wait()  # the driver thread parks here — intended; the page is frozen anyway
+        watchdog.cancel()
+        with self._dialogs_lock:
+            done = self._pending_dialogs.pop(dialog_id, entry)
+        self._answer_dialog_object(dialog, accept=done["accept"], prompt_text=done["prompt_text"])
+
+    def _answer_dialog_object(self, dialog: Any, *, accept: bool, prompt_text: Optional[str]) -> None:
+        """Apply the answer on the driver thread. A failure means the dialog already went away
+        (navigation, browser close) — the page unblocks either way, so it is logged, never raised."""
+        try:
+            if accept:
+                dialog.accept(prompt_text=prompt_text) if prompt_text is not None else dialog.accept()
+            else:
+                dialog.dismiss()
+        except Exception as exc:  # health: allow BLE001 -- a dead dialog is already answered in effect
+            logger.debug("dialog answer failed (dialog already gone): %s", exc)
+
+    def _resolve_dialog(self, dialog_id: str, accept: bool, prompt_text: Optional[str], by: str) -> bool:
+        """Supply a parked dialog's answer and release its handler. Pure Python — never touches the
+        playwright object, so it is safe from any thread while the driver thread is parked. First
+        resolver wins (agent before watchdog before driver stop)."""
+        with self._dialogs_lock:
+            entry = self._pending_dialogs.get(dialog_id)
+            if entry is None or entry["resolved"]:
+                return False
+            entry.update(accept=accept, prompt_text=prompt_text, resolved=True, by=by)
+            entry["event"].set()
+            return True
+
+    def _release_all_dialogs(self, by: str) -> None:
+        with self._dialogs_lock:
+            ids = list(self._pending_dialogs)
+        for dialog_id in ids:
+            self._resolve_dialog(dialog_id, False, None, by)
+
+    def pending_dialogs(self) -> list[DialogInfo]:
+        """JavaScript dialogs currently parked. BYPASSES the command queue by design: the queue is
+        exactly what a parked dialog blocks, so a marshalled query could never answer. The lock
+        only ever guards plain Python state."""
+        with self._dialogs_lock:
+            return [entry["info"] for entry in self._pending_dialogs.values()]
+
+    def respond_to_dialog(self, dialog_id: str, *, accept: bool, prompt_text: Optional[str] = None) -> None:
+        """Answer a parked dialog. Bypasses the command queue for the same reason as
+        ``pending_dialogs`` — the actual accept/dismiss is applied by the parked handler on the
+        driver thread, keeping every playwright object thread-confined."""
+        with self._dialogs_lock:
+            known = sorted(self._pending_dialogs)
+        if not self._resolve_dialog(dialog_id, accept, prompt_text, "agent"):
+            raise DriverError(f"dialog {dialog_id!r} is not pending (known: {known})")
+
+    # ── Frame tree ───────────────────────────────────────────────────────────
+
+    def frame_tree(self) -> list[dict]:
+        """The attached target's frames, walked live (``page.frames`` is always current, so no event
+        machine is needed). Entries: ``frame_id``, ``url``, ``name``, ``parent_frame_id``,
+        ``is_main``, ``depth``. Ids are minted per playwright frame object — which the connection
+        caches per guid — so one frame keeps its id across snapshots while it stays attached; ids
+        mean nothing outside this driver."""
+        def op() -> list[dict]:
+            page = self._require_page()
+            frames = list(page.frames)
+            live = set(frames)
+            for obj in list(self._frame_ids):
+                if obj not in live:
+                    del self._frame_ids[obj]
+
+            def fid(frame: Any) -> str:
+                if frame not in self._frame_ids:
+                    self._frame_seq += 1
+                    self._frame_ids[frame] = f"cf-f-{self._frame_seq}"
+                return self._frame_ids[frame]
+
+            out = []
+            for frame in frames:
+                parent = frame.parent_frame
+                depth, walker = 0, frame
+                while walker.parent_frame is not None and depth < 32:  # the cap is cycle paranoia
+                    depth += 1
+                    walker = walker.parent_frame
+                out.append({"frame_id": fid(frame), "url": str(frame.url), "name": str(frame.name or ""),
+                            "parent_frame_id": fid(parent) if parent is not None else None,
+                            "is_main": parent is None, "depth": depth})
+            return out
+
+        return self._invoke(op, None)
 
     # ── Target lifecycle (public, marshalled) ────────────────────────────────
 
@@ -371,12 +531,18 @@ def using_camoufox_engine() -> bool:
 
 def launch_camoufox(session_name: str, *, headless: bool = True) -> tuple[Optional[CamoufoxDriver], Optional[str]]:
     """Start a Camoufox driver for ``session_name``; ``(driver, None)`` once the browser is up,
-    else ``(None, error)``. Never raises."""
+    else ``(None, error)``. Never raises. Dialog handling follows the same
+    ``browser.dialog_policy`` / ``browser.dialog_timeout_s`` config the CDP supervisor reads."""
     if not camoufox_available():
         return None, ("browser.engine is 'camoufox' but the camoufox package is not installed. "
                       f"Install it with `{_CAMOUFOX_PACKAGE_HINT}` (the first fetch downloads ~1.3 GB), "
                       "or set browser.engine to auto.")
-    driver = CamoufoxDriver(headless=headless)
+    try:
+        from browser.session_cdp import get_dialog_policy_config
+        policy, timeout_s = get_dialog_policy_config()
+    except Exception:  # health: allow BLE001 -- a config read failure must not block a launch
+        policy, timeout_s = _DIALOG_POLICY_MUST_RESPOND, _DEFAULT_DIALOG_TIMEOUT_S
+    driver = CamoufoxDriver(headless=headless, dialog_policy=policy, dialog_timeout_s=timeout_s)
     try:
         driver.start()
     except Exception as exc:  # health: allow BLE001 -- a launch failure is reported as the session error
@@ -411,3 +577,32 @@ def stop_all_camoufox() -> None:
             stop_camoufox(name)
         except Exception as exc:  # health: allow BLE001 -- one stop failure must not skip the rest
             logger.debug("camoufox stop failed for %s: %s", name, exc)
+
+
+# ── Task → driver association ────────────────────────────────────────────────
+# ``browser_dialog`` is handed a task id, never a session name — the same shape as the CDP world,
+# where one supervisor registers per task. The association is written where task and driver meet
+# (``browser_exec``'s driver dispatch) and reads as last-exec-wins: the dialog blocking the model
+# lives in the browser the model is currently driving. Entries are pruned lazily — a dead driver
+# answers honestly through the normal error path and the next exec refreshes the mapping.
+
+_task_drivers: dict[str, CamoufoxDriver] = {}
+_task_drivers_lock = threading.Lock()
+
+
+def register_task_driver(task_id: str, driver: CamoufoxDriver) -> None:
+    """Record that ``task_id`` most recently drove ``driver`` (called from the browser_exec dispatch)."""
+    with _task_drivers_lock:
+        _task_drivers[task_id or "default"] = driver
+
+
+def driver_for_task(task_id: str) -> Optional[CamoufoxDriver]:
+    """The camoufox driver ``task_id`` most recently drove, or None. Dead drivers are dropped."""
+    with _task_drivers_lock:
+        driver = _task_drivers.get(task_id or "default")
+    if driver is not None and not driver.is_alive():
+        with _task_drivers_lock:
+            if _task_drivers.get(task_id or "default") is driver:
+                del _task_drivers[task_id or "default"]
+        return None
+    return driver

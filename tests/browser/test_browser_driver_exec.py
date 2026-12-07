@@ -134,6 +134,13 @@ class FakeDriver(BrowserDriver):
         self.calls.append(("wait_network_idle", timeout))
         return self.network_idle
 
+    def pending_dialogs(self):
+        return list(getattr(self, "parked", []))
+
+    def respond_to_dialog(self, dialog_id, *, accept, prompt_text=None):
+        self.calls.append(("respond_to_dialog", dialog_id, accept, prompt_text))
+        self.parked = [d for d in getattr(self, "parked", []) if d.dialog_id != dialog_id]
+
 
 @pytest.fixture
 def driver():
@@ -225,6 +232,54 @@ class TestJavaScript:
         info = json.loads(outcome.stdout.strip().replace("'", '"'))
         assert info["url"] == "https://example.com"
         assert info["w"] == 1280 and info["ph"] == 2000
+
+    def test_page_info_returns_the_dialog_branch_while_one_is_parked(self, driver):
+        """Harness parity: a parked dialog freezes the page's JS thread, so page_info must answer
+        {"dialog": ...} — never attempt the evaluate that would hang."""
+        from browser.driver import DialogInfo
+        driver.create_target("https://example.com")
+        driver.parked = [DialogInfo(dialog_id="cf-d-1", type="confirm", message="proceed?",
+                                    default_prompt="")]
+        outcome = run(driver, "print(page_info())")
+        assert outcome.returncode == 0
+        info = json.loads(outcome.stdout.strip().replace("'", '"'))
+        assert info == {"dialog": {"id": "cf-d-1", "type": "confirm", "message": "proceed?",
+                                   "defaultPrompt": ""}}
+        # The frozen-page evaluate must not even be attempted while the dialog is up.
+        exprs = [c[1] for c in driver.calls if c[0] == "evaluate"]
+        assert not any("location.href" in e for e in exprs)
+
+    def test_page_info_tolerates_a_driver_without_dialog_support(self, driver):
+        """The ABC's dialog surface is optional: a backend still raising NotImplementedError
+        (the CDP driver) must not break page_info — it just never takes the dialog branch."""
+        def no_support():
+            raise NotImplementedError("not ported behind the driver interface")
+
+        driver.pending_dialogs = no_support  # instance shadow: the CDP driver's shape
+        driver.create_target("https://example.com")
+        outcome = run(driver, "print(page_info()['url'])")
+        assert outcome.returncode == 0
+        assert "https://example.com" in outcome.stdout
+
+    def test_exec_starts_during_a_parked_dialog_without_touching_the_queue(self, driver):
+        """The discovery path: while a dialog is parked every marshalled driver call queues behind
+        the dialog-blocked operation, so the exec-startup attach verification must short-circuit —
+        or even page_info could never reach its dialog branch. Proven live on the real browser."""
+        import threading
+        from browser.driver import DialogInfo
+        driver.create_target("https://example.com")
+        driver.parked = [DialogInfo(dialog_id="cf-d-1", type="alert", message="hi")]
+        hang = threading.Event()  # never set: any marshalled driver call would block forever
+        original_list = driver.list_targets
+
+        def wedged_list_targets():
+            hang.wait(timeout=30)
+            return original_list()
+
+        driver.list_targets = wedged_list_targets
+        outcome = run(driver, "print(page_info()['dialog']['type'])", timeout_s=5)
+        assert outcome.returncode == 0
+        assert outcome.stdout.strip() == "alert"  # reached user code because nothing marshalled
 
 
 class TestTabs:
@@ -366,5 +421,5 @@ class TestHonestErrors:
 class TestExecThreading:
     def test_exec_runs_off_the_calling_thread(self, driver):
         main_ident = threading.get_ident()
-        outcome = run(driver, "import threading\nprint(threading.get_ident() == %d)" % main_ident)
+        outcome = run(driver, f"import threading\nprint(threading.get_ident() == {main_ident})")
         assert outcome.stdout.strip() == "False"

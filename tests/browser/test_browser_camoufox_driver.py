@@ -51,6 +51,31 @@ class FakeMouse:
         self._page._record("wheel", dx, dy)
 
 
+class FakeDialog:
+    """A playwright Dialog: read-only type/message/default_value, answered exactly once."""
+
+    def __init__(self, type="alert", message="a dialog", default_value=""):
+        self.type = type
+        self.message = message
+        self.default_value = default_value
+        self.answered = None  # ("accept", prompt_text) | ("dismiss", None) once the handler answers
+
+    def accept(self, prompt_text=None):
+        self.answered = ("accept", prompt_text)
+
+    def dismiss(self):
+        self.answered = ("dismiss", None)
+
+
+class FakeFrame:
+    """A playwright Frame: url/name/parent_frame, identity-stable like the connection's cached objects."""
+
+    def __init__(self, url, name="", parent_frame=None):
+        self.url = url
+        self.name = name
+        self.parent_frame = parent_frame
+
+
 class FakePage:
     def __init__(self, context):
         self.context = context
@@ -61,16 +86,33 @@ class FakePage:
         self.eval_script = lambda expr: f"evaluated:{expr}"
         self._closed = False
         self.gate = None  # optional threading.Event a call blocks on (timeout tests)
+        self.dialog_handlers = []
+        self.scripted_dialog = None  # a FakeDialog the evaluate trigger fires
+        self.frames = []
 
     def _record(self, method, *args):
         self.calls.append((method, threading.get_ident(), args))
         if self.gate is not None:
             self.gate.wait(timeout=30)  # a real page call blocking on the browser
 
+    def on(self, event, handler):
+        self._record("on", event)
+        if event == "dialog":
+            self.dialog_handlers.append(handler)
+
+    def _fire_dialog(self, dialog):
+        """What the browser does when page JS opens a dialog: dispatch to the listeners, inside
+        whatever call is in flight. A parking handler blocks THIS call — exactly like the real thing."""
+        for handler in list(self.dialog_handlers):
+            handler(dialog)
+
     def evaluate(self, expression):
         self._record("evaluate")
         if expression == "throw()":
             raise RuntimeError("playwright-js-error")
+        if expression == "trigger_dialog()" and self.scripted_dialog is not None:
+            self._fire_dialog(self.scripted_dialog)  # blocks here while a must_respond handler parks
+            return f"after-dialog:{self.scripted_dialog.answered}"
         return self.eval_script(expression)
 
     def goto(self, url, wait_until=None):
@@ -380,6 +422,218 @@ class TestInputMappings:
         assert driver.wait_network_idle(2.0) is False  # a timeout is the harness's False, not an error
 
 
+class TestDialogCapture:
+    """The parked-dialog surface — the camoufox answer to what the CDP supervisor owns on Chromium.
+    The fake fires dialogs synchronously inside evaluate, exactly like the real browser: a parking
+    handler blocks the evaluate (and with it the driver thread) until the answer arrives."""
+
+    def _policy_driver(self, fake_camoufox_module, policy, timeout_s=300.0):
+        d = CamoufoxDriver(headless=True, os_pin="windows", timeout=5.0,
+                           dialog_policy=policy, dialog_timeout_s=timeout_s)
+        d.start()
+        return d
+
+    def _trigger_async(self, driver):
+        """Run the dialog-triggering evaluate off the test thread (it blocks while parked)."""
+        outcome = {}
+
+        def run():
+            try:
+                outcome["value"] = driver.evaluate("trigger_dialog()")
+            except Exception as exc:
+                outcome["error"] = exc
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        return thread, outcome
+
+    def _script(self, driver, dialog):
+        target_id = driver.create_target()
+        page = driver._pages[target_id]
+        page.scripted_dialog = dialog
+        return page
+
+    def test_listener_registered_on_every_target(self, driver):
+        target_id = driver.create_target()
+        page = driver._pages[target_id]
+        assert len(page.dialog_handlers) == 1
+
+    def test_must_respond_parks_and_agent_answer_unblocks(self, driver):
+        from tests.waiting import wait_until
+        dialog = FakeDialog(type="prompt", message="name?", default_value="def")
+        self._script(driver, dialog)
+        thread, outcome = self._trigger_async(driver)
+
+        # The dialog is parked and visible even though the driver thread is blocked inside evaluate —
+        # pending_dialogs bypasses the command queue by design, or this query could never answer.
+        parked = wait_until(lambda: driver.pending_dialogs() or None, timeout=5, what="parked dialog")
+        assert parked[0].type == "prompt" and parked[0].message == "name?"
+        assert parked[0].default_prompt == "def"
+        assert "value" not in outcome, "the evaluate must stay blocked behind its dialog"
+
+        driver.respond_to_dialog(parked[0].dialog_id, accept=True, prompt_text="typed-in")
+        wait_until(lambda: outcome.get("value"), timeout=5, what="unblocked evaluate")
+        assert dialog.answered == ("accept", "typed-in")
+        assert driver.pending_dialogs() == []  # the handler retired the entry after answering
+        thread.join(timeout=5)
+
+    def test_respond_dismiss(self, driver):
+        from tests.waiting import wait_until
+        dialog = FakeDialog(type="confirm", message="proceed?")
+        self._script(driver, dialog)
+        thread, outcome = self._trigger_async(driver)
+        parked = wait_until(lambda: driver.pending_dialogs() or None, timeout=5)
+        driver.respond_to_dialog(parked[0].dialog_id, accept=False)
+        wait_until(lambda: outcome.get("value"), timeout=5)
+        assert dialog.answered == ("dismiss", None)
+        thread.join(timeout=5)
+
+    def test_auto_dismiss_never_parks(self, fake_camoufox_module):
+        driver = self._policy_driver(fake_camoufox_module, "auto_dismiss")
+        try:
+            dialog = FakeDialog(type="alert", message="hi")
+            self._script(driver, dialog)
+            value = driver.evaluate("trigger_dialog()")  # returns inline — no parking at all
+            assert value.startswith("after-dialog:")
+            assert dialog.answered == ("dismiss", None)
+            assert driver.pending_dialogs() == []
+        finally:
+            driver.stop()
+
+    def test_auto_accept_prompt_supplies_the_default_value(self, fake_camoufox_module):
+        driver = self._policy_driver(fake_camoufox_module, "auto_accept")
+        try:
+            dialog = FakeDialog(type="prompt", message="name?", default_value="the-default")
+            self._script(driver, dialog)
+            driver.evaluate("trigger_dialog()")
+            assert dialog.answered == ("accept", "the-default")
+        finally:
+            driver.stop()
+
+    def test_watchdog_dismisses_after_the_timeout(self, fake_camoufox_module):
+        from tests.waiting import wait_until
+        driver = self._policy_driver(fake_camoufox_module, "must_respond", timeout_s=0.5)
+        try:
+            dialog = FakeDialog(type="confirm", message="proceed?")
+            self._script(driver, dialog)
+            thread, outcome = self._trigger_async(driver)
+            wait_until(lambda: driver.pending_dialogs() or None, timeout=5)
+            # Nobody answers: the watchdog must — the page cannot stay frozen forever.
+            wait_until(lambda: outcome.get("value"), timeout=5, what="watchdog release")
+            assert dialog.answered == ("dismiss", None)
+            thread.join(timeout=5)
+        finally:
+            driver.stop()
+
+    def test_respond_unknown_id_errors_naming_the_known(self, driver):
+        from tests.waiting import wait_until
+        dialog = FakeDialog(type="alert")
+        self._script(driver, dialog)
+        thread, outcome = self._trigger_async(driver)
+        parked = wait_until(lambda: driver.pending_dialogs() or None, timeout=5)
+        with pytest.raises(DriverError, match="not pending"):
+            driver.respond_to_dialog("cf-d-999", accept=True)
+        try:
+            driver.respond_to_dialog("cf-d-999", accept=True)
+        except DriverError as exc:
+            assert parked[0].dialog_id in str(exc)  # the error names the candidates, like the supervisor
+        driver.respond_to_dialog(parked[0].dialog_id, accept=True)  # cleanup: release the handler
+        wait_until(lambda: outcome.get("value"), timeout=5)
+        thread.join(timeout=5)
+
+    def test_first_resolver_wins(self, driver):
+        from tests.waiting import wait_until
+        dialog = FakeDialog(type="confirm")
+        self._script(driver, dialog)
+        thread, outcome = self._trigger_async(driver)
+        parked = wait_until(lambda: driver.pending_dialogs() or None, timeout=5)
+        driver.respond_to_dialog(parked[0].dialog_id, accept=True)
+        wait_until(lambda: outcome.get("value"), timeout=5)
+        assert dialog.answered == ("accept", None)
+        with pytest.raises(DriverError):
+            driver.respond_to_dialog(parked[0].dialog_id, accept=False)  # too late — already resolved
+        thread.join(timeout=5)
+
+    def test_stop_releases_a_parked_dialog(self, driver):
+        """A parked handler blocks the driver thread; without the release, teardown would hang
+        behind it. stop() must unwind the park first."""
+        from tests.waiting import wait_until
+        dialog = FakeDialog(type="alert")
+        self._script(driver, dialog)
+        thread, outcome = self._trigger_async(driver)
+        wait_until(lambda: driver.pending_dialogs() or None, timeout=5)
+        driver.stop()
+        wait_until(lambda: outcome.get("value") or outcome.get("error"), timeout=8, what="stop release")
+        assert dialog.answered == ("dismiss", None)  # stop resolves with dismiss
+        thread.join(timeout=5)
+
+    def test_beforeunload_passes_through(self, driver):
+        from tests.waiting import wait_until
+        dialog = FakeDialog(type="beforeunload", message="leave?")
+        self._script(driver, dialog)
+        thread, outcome = self._trigger_async(driver)
+        parked = wait_until(lambda: driver.pending_dialogs() or None, timeout=5)
+        assert parked[0].type == "beforeunload"
+        driver.respond_to_dialog(parked[0].dialog_id, accept=True)  # accept = allow the navigation
+        wait_until(lambda: outcome.get("value"), timeout=5)
+        thread.join(timeout=5)
+
+
+class TestFrameTree:
+    def test_single_main_frame(self, driver):
+        target_id = driver.create_target()
+        page = driver._pages[target_id]
+        main = FakeFrame("https://example.com", name="")
+        page.frames = [main]
+        tree = driver.frame_tree()
+        assert len(tree) == 1
+        assert tree[0]["is_main"] is True and tree[0]["depth"] == 0
+        assert tree[0]["parent_frame_id"] is None
+        assert tree[0]["url"] == "https://example.com"
+
+    def test_nested_frames_carry_parent_links_and_depth(self, driver):
+        target_id = driver.create_target()
+        page = driver._pages[target_id]
+        main = FakeFrame("https://example.com")
+        child = FakeFrame("https://frame.example", name="ad", parent_frame=main)
+        grandchild = FakeFrame("https://deep.example", parent_frame=child)
+        page.frames = [main, child, grandchild]
+        tree = driver.frame_tree()
+        by_url = {f["url"]: f for f in tree}
+        assert by_url["https://frame.example"]["parent_frame_id"] == by_url["https://example.com"]["frame_id"]
+        assert by_url["https://deep.example"]["depth"] == 2
+        assert by_url["https://frame.example"]["name"] == "ad"
+        assert by_url["https://example.com"]["is_main"] is True
+        assert by_url["https://frame.example"]["is_main"] is False
+
+    def test_frame_ids_are_stable_while_the_frame_lives(self, driver):
+        target_id = driver.create_target()
+        page = driver._pages[target_id]
+        main = FakeFrame("https://example.com")
+        child = FakeFrame("https://frame.example", parent_frame=main)
+        page.frames = [main, child]
+        first = {f["url"]: f["frame_id"] for f in driver.frame_tree()}
+        second = {f["url"]: f["frame_id"] for f in driver.frame_tree()}
+        assert first == second
+
+    def test_detached_frames_drop_out_and_their_ids_are_forgotten(self, driver):
+        target_id = driver.create_target()
+        page = driver._pages[target_id]
+        main = FakeFrame("https://example.com")
+        child = FakeFrame("https://frame.example", parent_frame=main)
+        page.frames = [main, child]
+        first_child_id = {f["url"]: f["frame_id"] for f in driver.frame_tree()}["https://frame.example"]
+        page.frames = [main]  # the iframe navigated away / was removed
+        assert [f["url"] for f in driver.frame_tree()] == ["https://example.com"]
+        page.frames = [main, child]  # even the same object coming back mints fresh — the old id died
+        second_child_id = {f["url"]: f["frame_id"] for f in driver.frame_tree()}["https://frame.example"]
+        assert second_child_id != first_child_id
+
+    def test_frame_tree_requires_an_attached_target(self, driver):
+        with pytest.raises(DriverError):
+            driver.frame_tree()
+
+
 class TestTimeout:
     def test_a_wedged_operation_times_out_as_driver_error(self, driver, fake_camoufox_module):
         target_id = driver.create_target()
@@ -400,7 +654,21 @@ def test_driver_is_abc_conformant(driver):
     assert isinstance(driver, BrowserDriver)
 
 
-def test_dialog_and_frame_surface_is_explicitly_unimplemented(driver):
+def test_dialog_and_frame_surface_is_implemented(driver):
+    """Slice 3: the camoufox backend implements the dialog/frame surface the ABC documents —
+    the detailed behavior contracts live in TestDialogCapture / TestFrameTree."""
+    assert driver.pending_dialogs() == []  # implemented: an empty park, not a NotImplementedError
+    target_id = driver.create_target()
+    driver._pages[target_id].frames = []
+    assert driver.frame_tree() == []
+
+
+def test_cdp_driver_keeps_the_surface_unimplemented():
+    """The CDP backend deliberately does NOT implement dialogs/frames: on CDP browsers the surface
+    is owned by browser.supervisor.CDPSupervisor (see the ABC's comment block) — a half-capture in
+    the driver would double-consume events the supervisor already handles correctly."""
+    from browser.driver_cdp import CDPDriver
+    driver = CDPDriver("ws://127.0.0.1:1/unused")  # never started: the surface raises before any I/O
     with pytest.raises(NotImplementedError):
         driver.pending_dialogs()
     with pytest.raises(NotImplementedError):

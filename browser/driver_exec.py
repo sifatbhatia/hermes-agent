@@ -34,8 +34,8 @@ never wrong browser control).
 from __future__ import annotations
 
 import json
-import math  # noqa: F401  (pre-imported into the exec namespace, as the harness leaks it)
-import base64  # noqa: F401  (same)
+import math
+import base64
 import os
 import re
 import sys
@@ -49,7 +49,7 @@ from dataclasses import dataclass
 from io import StringIO
 from pathlib import Path
 from typing import Any, Optional
-from urllib.parse import urlparse  # noqa: F401  (pre-imported into the exec namespace)
+from urllib.parse import urlparse
 
 from browser.driver import BrowserDriver, DriverError
 
@@ -91,7 +91,7 @@ class _TabState:
 
 
 _states_lock = threading.Lock()
-_states: "weakref.WeakKeyDictionary[BrowserDriver, _TabState]" = weakref.WeakKeyDictionary()
+_states: weakref.WeakKeyDictionary[BrowserDriver, _TabState] = weakref.WeakKeyDictionary()
 
 
 def _state_for(driver: BrowserDriver) -> _TabState:
@@ -138,7 +138,18 @@ def _helpers(ctx: _ExecContext) -> dict:
 
     def _ensure_current() -> Optional[str]:
         """The daemon-startup attach analogue: keep the attached tab while it lives, else adopt the
-        first open page, else create one. Returns the current target id."""
+        first open page, else create one. Returns the current target id.
+
+        A parked dialog short-circuits the verification: every marshalled driver call queues behind
+        the dialog-blocked operation, so even ``list_targets`` would hang — yet the frozen page
+        guarantees the attached tab still exists, which is all the verification would establish.
+        Skipping it is what lets ``page_info()`` reach its dialog branch at all (the harness
+        answers the same probe from the daemon's memory, never touching the page either)."""
+        try:
+            if driver.pending_dialogs():
+                return state.current
+        except (NotImplementedError, DriverError):
+            pass  # a backend without the dialog surface has no parked dialogs to shortcut for
         targets = _live_targets()
         ids = [t.target_id for t in targets]
         if state.current in ids:
@@ -185,9 +196,19 @@ def _helpers(ctx: _ExecContext) -> dict:
         return {}
 
     def page_info():
-        """``{url, title, w, h, sx, sy, pw, ph}`` — viewport + scroll + page size. On a Camoufox
-        session there is no frozen-JS-thread dialog detection (Playwright auto-dismisses unhandled
-        dialogs), so the dialog branch of the harness contract simply never fires."""
+        """``{url, title, w, h, sx, sy, pw, ph}`` — viewport + scroll + page size. The harness
+        contract's dialog branch applies: while a native dialog is parked the page's JS thread is
+        frozen — the evaluate below would hang — so, exactly like browser-harness, the answer is
+        ``{"dialog": {...}}`` instead. Keys mirror the CDP event shape the harness passes through
+        (``defaultPrompt`` camelCase included), plus the ``id`` ``browser_dialog`` answers."""
+        try:
+            parked = driver.pending_dialogs()
+        except (NotImplementedError, DriverError):
+            parked = []
+        if parked:
+            dialog = parked[0]
+            return {"dialog": {"id": dialog.dialog_id, "type": dialog.type, "message": dialog.message,
+                               "defaultPrompt": dialog.default_prompt}}
         expression = ("JSON.stringify({url:location.href,title:document.title,w:innerWidth,h:innerHeight,"
                       "sx:scrollX,sy:scrollY,pw:document.documentElement.scrollWidth,"
                       "ph:document.documentElement.scrollHeight})")
@@ -330,7 +351,7 @@ def _helpers(ctx: _ExecContext) -> dict:
                                                "edge://newtab", "about:newtab"))):
                     goto_url(url)
                     return cur.get("targetId") or cur.get("target_id")
-            except Exception:  # health: allow BLE001 -- reuse is best-effort; falling through is correct
+            except Exception:  # health: allow BLE001, S110 -- reuse is best-effort; falling through is correct
                 pass
         target_id = driver.create_target("about:blank")
         driver.attach(target_id)  # create_target already attaches; explicit for backend parity
@@ -358,7 +379,7 @@ def _helpers(ctx: _ExecContext) -> dict:
             cur = current_tab()
             if cur["url"] and not cur["url"].startswith(_INTERNAL_SCHEMES):
                 return cur
-        except Exception:  # health: allow BLE001 -- stale attachment is exactly what this heals
+        except Exception:  # health: allow BLE001, S110 -- stale attachment is exactly what this heals
             pass
         switch_tab(tabs[0]["targetId"])
         return tabs[0]
@@ -526,7 +547,7 @@ def _exec_worker(ctx: _ExecContext, code: str) -> None:
         if exc.code not in (None, 0):
             ctx.err.write(f"SystemExit: {exc.code}\n")
             raise _ExecFailed from exc
-    except BaseException:
+    except BaseException:  # health: allow BLE001 -- any model-code failure is stderr+exit 1, never process-level
         ctx.err.write(traceback.format_exc())
         raise _ExecFailed
 
@@ -559,7 +580,8 @@ def run_exec(driver: BrowserDriver, code: str, *, workspace: Optional[str] = Non
                 ctx.err.write(traceback.format_exc())
                 outcome["failed"] = True
 
-        worker = threading.Thread(target=run, name="browser-driver-exec", daemon=True)
+        from agent.memory_provider import spawn_context_thread  # health: allow PLC0415 -- heavy module; the exec path is the only consumer here
+        worker = spawn_context_thread(run, name="browser-driver-exec", daemon=True)
         worker.start()
         worker.join(timeout=max(1.0, timeout_s))
         if worker.is_alive():
