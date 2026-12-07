@@ -1191,6 +1191,44 @@ class GatewaySlashCommandsMixin(
                 example = t("gateway.footer.example_line", preview=preview)
         return t("gateway.footer.saved", state=_state(new_state), example=example)
 
+    async def _handle_refresh_command(self, event: MessageEvent) -> Optional[str]:
+        """``/refresh``: re-read this chat's prompt, skills and MCP tools without resetting the session."""
+        session_key = self._session_key_for_source(event.source)
+        session_id = self.session_store.peek_session_id(session_key)
+        if not session_id:
+            return t("gateway.refresh.no_session")
+
+        async def _run_refresh() -> str:
+            async with self._async_profile_scope_for_source(event.source):
+                epoch = await self.persistence.aio.sessions.request_prompt_refresh(session_id)
+                skills_result = await self._handle_reload_skills_command(event)
+                mcp_result = await self._execute_mcp_reload(event)
+            return t("gateway.refresh.done", session_id=session_id, epoch=epoch,
+                     skills=skills_result, mcp=mcp_result)
+
+        user_config = self._read_user_config()
+        approvals = user_config.get("approvals") if isinstance(user_config, dict) else None
+        if isinstance(approvals, dict) and not approvals.get("mcp_reload_confirm", True):
+            return await _run_refresh()
+
+        async def _on_confirm(choice: str) -> Optional[str]:
+            if choice == "cancel":
+                return t("gateway.refresh.cancelled")
+            if choice == "always":
+                try:
+                    from cli import save_config_value
+                    save_config_value("approvals.mcp_reload_confirm", False)
+                except Exception as exc:
+                    logger.warning("Failed to persist mcp_reload_confirm=false: %s", exc)
+            result = await _run_refresh()
+            if choice == "always":
+                return f"{result}\n\n" + t("gateway.reload_mcp.always_followup")
+            return result
+
+        return await self._request_slash_confirm(
+            event=event, command="refresh", title="/refresh",
+            message=t("gateway.refresh.confirm_prompt"), handler=_on_confirm)
+
     async def _handle_reload_command(self, event: MessageEvent) -> Optional[str]:
         """``/reload mcp|skills``: run that reload; bare or unknown lists the subcommands (the ``.env``
         reload of a bare ``/reload`` is the terminal's: the gateway reads its own environment)."""

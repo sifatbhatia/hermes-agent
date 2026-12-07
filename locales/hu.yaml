@@ -321,6 +321,15 @@ gateway:
     none_connected: "Nincsenek csatlakoztatott MCP-szerverek."
     tools_available: "\n🔧 {tools} eszköz érhető el {servers} szerverről"
     failed: "❌ MCP újratöltés sikertelen: {error}"
+  refresh:
+    no_session: "No active session here yet. Send a message first, then use /refresh."
+    confirm_prompt: "Refresh this chat without starting a new session? This reloads the current prompt, skills and MCP tools. MCP reload rebuilds the tool set and invalidates the provider prompt cache."
+    cancelled: "Refresh cancelled."
+    done: "🔄 Refreshed session {session_id} (prompt epoch {epoch}).
+
+{skills}
+
+{mcp}"
   reload_skills:
     header: "🔄 **Készségek újratöltve**\n"
     no_new: "Nem észleltünk új készséget."
