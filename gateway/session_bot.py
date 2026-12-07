@@ -407,14 +407,39 @@ def _bot_chat_creation_id(authority, actor):
     return generation_request_id(base, pick.generation)
 
 
+def _transfer_claim_result(store, row):
+    """The stored result of the running claim a transferred Bot DM rode, when one is committed."""
+    if not row.generation:
+        return None
+    for candidate in store.admissions.list(session_id=row.target_session_id, pending_only=False):
+        if (candidate.admission_id != row.admission_id and candidate.generation == row.generation
+                and candidate.outcome in ('completed', 'interrupted', 'rejected', 'failed')):
+            from gateway.session_results import admission_result
+            return admission_result(store, candidate.admission_id)
+    return None
+
+
 def _admission_outcome(authority, admission_id, fallback=None):
     """``(status, reply)`` of one admission, read from its committed result, never transcript recency."""
     store = authority_persistence(authority)
     row = store.admissions.get(admission_id=admission_id)
     if row is None:
         return _expired_outcome(authority, fallback)
+    if row.status == 'terminal' and row.outcome == 'steering':
+        # The row is terminal only as a fence while the receiving claim carries it; to the sender
+        # it is an in-flight claim, and its transfer expires with that claim's settlement.
+        return 'claimed', ''
     from gateway.session_results import admission_result
     saved = admission_result(store, admission_id)
+    # Only a transfer's outcomes ever need the receiving claim's result; every other terminal row
+    # carries its own (or none by design), so the admission-history scan is skipped for them.
+    transferred = (_transfer_claim_result(store, row)
+                   if row.status == 'terminal' and row.outcome in ('steered', 'interrupted') else None)
+    if row.outcome == 'steered' and transferred is not None:
+        # A transfer has no result row of its own: the receiving turn's final response is the reply
+        # this delivery was waiting for. Reading it by the shared generation keeps the receipt tied
+        # to exactly the claim the steer transfer was fenced to.
+        saved = transferred
     if saved is not None and row.status != 'terminal':
         # The settlement committed (from its worker thread) between these two reads. Its result and
         # terminal outcome commit together, so re-read the row: the stale ``started`` row has no
@@ -430,7 +455,8 @@ def _admission_outcome(authority, admission_id, fallback=None):
         reply = saved['result'].get('final_response', '')
         # A turn stopped mid-run (the sender's message_agent cancel, or a Stop on the target) did
         # not fail: the sender hears ``cancelled``, never a failure to retry or report as broken.
-        status = {'completed': 'settled', 'interrupted': 'cancelled'}.get(row.outcome, 'failed')
+        status = {'completed': 'settled', 'steered': 'settled', 'interrupted': 'cancelled'}.get(
+            row.outcome, 'failed')
         from gateway.session_bot_outcome import owner_stopped
         if status == 'cancelled' and owner_stopped(saved['result']):
             status = 'failed'  # its gateway stopped mid-turn: never re-run, and nobody cancelled it
@@ -440,6 +466,10 @@ def _admission_outcome(authority, admission_id, fallback=None):
         from gateway.response_filters import is_intentional_silence_response, strip_trailing_silence_marker
         if status == 'settled':
             reply = '' if is_intentional_silence_response(reply) else strip_trailing_silence_marker(reply)
+    elif row.outcome == 'interrupted' and transferred is not None:
+        # The receiving turn took the DM and was then interrupted. No result exists on the transfer
+        # row itself, but the outcome is still a definite cancellation, never a resendable failure.
+        status = 'cancelled'
     elif fallback is not None and fallback.get('status') in {'settled', 'failed'}:
         status = fallback['status']
     return status, reply
@@ -631,6 +661,15 @@ async def _maybe_retry(authority, home, path, record):
         # delivery performs the same derived retry once the FIFO has room.
         record.update(status='claimed', reply='')
         return
+    if receipt.status == 'queued':
+        try:
+            # The retry is the same logical DM: if another turn is already running, it gets the
+            # same best-effort side-lane transfer as the original admission. The admission is
+            # already durable, so a failure here must never fail the delivery.
+            from gateway.session_queued_controls import steer_bot_delivery
+            await steer_bot_delivery(authority, ref, receipt.admission_id)
+        except Exception:
+            logging.getLogger(__name__).exception('Bot DM retry side-lane transfer failed; FIFO delivery continues')
     record.update(_result(authority, record))
     if record['status'] in {'queued', 'claimed'}:
         _watch_reply(authority, home, record['delivery_id'], receipt.admission_id)
@@ -990,6 +1029,14 @@ async def _admit(authority, actor, home, root, key, message, ref, live, entry, a
             logging.getLogger(__name__).info('Bot Chat delivery %s refused (%s)', key, exc.reason)
             await refuse_pin(home, key)
         raise
+    if receipt.status == 'queued':
+        try:
+            # The admission is already durable. Steering is only a scheduling optimization: any
+            # failure here must leave the ordinary FIFO delivery intact, not fail a committed DM.
+            from gateway.session_queued_controls import steer_bot_delivery
+            await steer_bot_delivery(authority, ref, receipt.admission_id)
+        except Exception:
+            logging.getLogger(__name__).exception('Bot DM side-lane transfer failed; FIFO delivery continues')
     record.update(status='canonical', admission_id=receipt.admission_id)
     record.update(_result(authority, record))
     if record['status'] in {'queued', 'claimed'}:
