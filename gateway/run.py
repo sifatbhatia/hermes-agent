@@ -1739,17 +1739,28 @@ async def _discover_gateway_mcp_tools(config: object) -> None:
             await loop.run_in_executor(None, copy_context().run, discover_mcp_tools)
             return
         lease_s = discovery_pass_lease_seconds()
-        for profile_name, profile_home in _multiplex_profile_homes(config):
-            report_startup_progress(lease_s, phase=f"mcp_discovery:{profile_name}")
-            started = time.monotonic()
-            logger.info("MCP tool discovery starting for profile '%s'", profile_name)
-            try:
-                with _profile_runtime_scope(Path(profile_home)):
-                    await loop.run_in_executor(None, copy_context().run, discover_mcp_tools)
-            except Exception:
-                logger.warning("MCP tool discovery failed for profile '%s' after %.2fs", profile_name, time.monotonic() - started, exc_info=True)
-            else:
-                logger.info("MCP tool discovery finished for profile '%s' in %.2fs", profile_name, time.monotonic() - started)
+        try:
+            max_conc = max(1, int(os.environ.get("HERMES_MCP_DISCOVERY_CONCURRENCY", "4")))
+        except ValueError:
+            max_conc = 4
+        sem = asyncio.Semaphore(max_conc)
+
+        async def _discover_profile(profile_name: str, profile_home: Path) -> None:
+            async with sem:
+                report_startup_progress(lease_s, phase=f"mcp_discovery:{profile_name}")
+                started = time.monotonic()
+                logger.info("MCP tool discovery starting for profile '%s'", profile_name)
+                try:
+                    with _profile_runtime_scope(Path(profile_home)):
+                        ctx = copy_context()
+                    await loop.run_in_executor(None, ctx.run, discover_mcp_tools)
+                except Exception:
+                    logger.warning("MCP tool discovery failed for profile '%s' after %.2fs", profile_name, time.monotonic() - started, exc_info=True)
+                else:
+                    logger.info("MCP tool discovery finished for profile '%s' in %.2fs", profile_name, time.monotonic() - started)
+
+        profiles = list(_multiplex_profile_homes(config))
+        await asyncio.gather(*(_discover_profile(name, home) for name, home in profiles))
 
 
 def _platform_has_bot_credential(platform: "Platform", platform_config: "PlatformConfig") -> bool:

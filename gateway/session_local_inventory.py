@@ -396,8 +396,15 @@ def agent_inventory(agent) -> dict:
     with contextlib.suppress(Exception):
         from agent.voice_turn_route import session_runtime_view
         info["provider"] = _session_provider(session_runtime_view(agent))
-    with contextlib.suppress(Exception):
-        info["tools"] = _grouped(getattr(agent, "tools", None))
+    raw_tools = getattr(agent, "tools", None)
+    if isinstance(raw_tools, (list, tuple)):
+        try:
+            info["tools"] = _grouped(raw_tools)
+            info["tools_provenance"] = "resident_agent"
+        except Exception:
+            info["tools_provenance"] = "unknown"
+    else:
+        info["tools_provenance"] = "unknown"
     info["system_prompt"] = getattr(agent, "_cached_system_prompt", "") or ""
     compressor = getattr(agent, "context_compressor", None)
     if compressor is not None and getattr(compressor, "context_length", None):
