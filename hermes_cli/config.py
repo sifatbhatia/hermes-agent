@@ -960,7 +960,7 @@ _EXTRA_KNOWN_ROOT_KEYS = {
     "multiplex_profiles", "profile_routes", "platforms", "require_mention",
     "unauthorized_dm_behavior", "signal", "allow_all_users",
     "timeouts",          # unified timeout resolution section (agent/deadline.py)
-    "inherit_default", "toolsets_pinned", "disabled_toolsets",  # live profile inheritance
+    "inherit_default", "inherit_mcp_servers", "toolsets_pinned", "disabled_toolsets",  # live profile inheritance
 }
 _KNOWN_ROOT_KEYS = frozenset(DEFAULT_CONFIG.keys()) | _EXTRA_KNOWN_ROOT_KEYS
 

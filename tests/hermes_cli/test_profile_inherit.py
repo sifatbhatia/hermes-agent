@@ -70,12 +70,12 @@ def test_profile_inherits_models_tools_plugins_and_keeps_identity(tmp_path: Path
     assert set(cps.keys()) == {"token-plan", "subq", "bot-only"}
     assert cps["token-plan"]["base_url"] == "https://override.example/v1"
 
-    # Capabilities & optimizations inherited
+    # Capabilities & optimizations inherited (mcp_servers stays opt-in to avoid N*profiles stdio spawns)
     assert cfg["image_gen"]["provider"] == "openai-codex"
     assert cfg["prompt_caching"]["cache_ttl"] == "1h"
     assert cfg["skills"]["index_desc_limit"] == 30
     assert cfg["tools"]["tool_search"]["listing_max_tokens"] == 900
-    assert cfg["mcp_servers"]["docs"]["url"] == "https://mcp.example"
+    assert "mcp_servers" not in cfg
 
     # Plugins: union enabled minus profile's disabled
     assert "image_gen/openai-codex" in cfg["plugins"]["enabled"]
