@@ -128,6 +128,13 @@ def _ensure_authority_connection() -> tuple[Any, Any]:
         },
         operator=True,
     )
+    # Register as a native legacy transport so `session.list (scope=stored)` lists local conversations.
+    try:
+        native_map = getattr(authority, "_native_legacy_transports", None)
+        if isinstance(native_map, dict):
+            native_map[_AUTH_CONN.actor.transport_id] = _AUTH_CONN.actor
+    except Exception:
+        pass
     return _AUTH_CONN, transport
 
 
