@@ -420,6 +420,15 @@ def get_skill_search_roots(local: Optional[Path] = None, *, include_project: boo
     if create_dir is not None and create_dir.is_dir():
         roots.append((TIER_CREATE_DIR, create_dir))
     roots += [(TIER_EXTERNAL, d) for d in get_external_skills_dirs()]
+    # Shared cross-profile skills (e.g. Interfrange `hermes-ui`) live in `<root>/shared_skills`
+    # so every bot profile inherits generative-UI docs without duplicating folders or bloating prompts.
+    try:
+        from hermes_constants import get_default_hermes_root
+        shared_skills = Path(get_default_hermes_root()) / "shared_skills"
+        if shared_skills.is_dir():
+            roots.append((TIER_EXTERNAL, shared_skills))
+    except Exception:
+        pass
     seen: set[Path] = set()
     return [(t, d) for t, d in roots if not (d in seen or seen.add(d))]
 

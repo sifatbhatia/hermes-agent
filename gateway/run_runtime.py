@@ -830,6 +830,11 @@ async def settle_gateway_runtime(runner, budget=None, reason=None):
     store = getattr(runner, 'session_ticket_store', None)
     if store is not None:
         store.revoke()
+    frange_handle = getattr(runner, 'frange_api', None)
+    if frange_handle is not None:
+        from tui_gateway.frange import stop_frange_listener
+        await stop_frange_listener(frange_handle)
+        runner.frange_api = None
     handle = getattr(runner, 'session_api', None)
     if handle is not None:
         await stop_gateway_api(handle)
