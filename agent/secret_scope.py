@@ -466,7 +466,10 @@ def build_profile_secret_scope(hermes_home: Path, *, process_home: Optional[bool
     own profile's ``.env`` templates resolve against in place of the live process env, its dotenv output
     already peeled back (``env_loader.dotenv_lookup_from``); a process-global key keeps the live env's value,
     as ``get_secret`` reads that key from ``os.environ``, and a line naming one sees that value."""
-    secrets = load_env_file(Path(hermes_home) / ".env")
+    env_path = Path(hermes_home) / ".env"
+    secrets = load_env_file(env_path)
+    from hermes_cli.profile_inherit import merge_default_env
+    secrets = merge_default_env(env_path, secrets)
     # Launch-only keys are never profile secrets (#135200): get_secret consults
     # _is_global_env first, but direct scope.get readers (e.g. platform_gate_env
     # under multiplexing) do not — a planted .env entry would otherwise survive

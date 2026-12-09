@@ -960,6 +960,7 @@ _EXTRA_KNOWN_ROOT_KEYS = {
     "multiplex_profiles", "profile_routes", "platforms", "require_mention",
     "unauthorized_dm_behavior", "signal", "allow_all_users",
     "timeouts",          # unified timeout resolution section (agent/deadline.py)
+    "inherit_default", "toolsets_pinned", "disabled_toolsets",  # live profile inheritance
 }
 _KNOWN_ROOT_KEYS = frozenset(DEFAULT_CONFIG.keys()) | _EXTRA_KNOWN_ROOT_KEYS
 
@@ -1992,7 +1993,9 @@ def _load_config_cache_sig(config_path: Path, *, ignore_user: bool = False) -> t
         return None, (0, 0, 0, 0, "", *managed_sig)
     if user_sig is None and managed_sig == (0, 0, 0, 0, ""):
         return None, None
-    return user_sig, (*(user_sig or (0, 0, 0, 0, "")), *managed_sig)
+    from hermes_cli.profile_inherit import default_config_sig_for_profile
+    parent_sig = default_config_sig_for_profile(config_path)
+    return user_sig, (*(user_sig or (0, 0, 0, 0, "")), *managed_sig, *parent_sig)
 
 
 def _last_known_good_fallback(config_path: Path, path_key: str, cache_sig, exc: Exception) -> Optional[dict[str, Any]]:
@@ -2127,6 +2130,8 @@ def _load_config_impl(*, want_deepcopy: bool) -> dict[str, Any]:
                     user_config["agent"] = agent_user_config
                     user_config.pop("max_turns", None)
 
+                from hermes_cli.profile_inherit import merge_default_into_profile
+                user_config = merge_default_into_profile(config_path, user_config)
                 config = _deep_merge(config, user_config)
                 from hermes_cli.moa_config import apply_user_moa_presets
                 apply_user_moa_presets(config, user_config)
@@ -2270,6 +2275,9 @@ def save_config(
             effective_preserve_keys = _explicit_config_paths(_raw_for_paths) | set(preserve_keys or ())
             normalized = _strip_default_values(normalized, DEFAULT_CONFIG, preserve_keys=effective_preserve_keys)
 
+        from hermes_cli.profile_inherit import strip_inherited_for_save
+        normalized = strip_inherited_for_save(config_path, normalized, _raw_for_paths)
+
         note_first_stamp(config_path.parent, _raw_for_paths, normalized)
         atomic_config_replace(config_path, normalized, extra_content_on_create=_commented_sections_for_save(normalized))
         _secure_file(config_path)
@@ -2289,7 +2297,10 @@ def load_env() -> dict[str, str]:
         return {}
     from agent.secret_scope import load_env_file  # the one .env tokenizer; also installs profile scopes
 
-    env = load_env_file(get_env_path())
+    env_path = get_env_path()
+    env = load_env_file(env_path)
+    from hermes_cli.profile_inherit import merge_default_env
+    env = merge_default_env(env_path, env)
     _note_policy("note_env_policy", env.get("HERMES_REDACT_SECRETS"))
     return env
 

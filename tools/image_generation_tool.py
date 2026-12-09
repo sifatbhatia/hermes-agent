@@ -339,18 +339,34 @@ def _postprocess_image_generate_result(raw: str, task_id: str | None = None) -> 
     image = payload.get("image")
     if not isinstance(image, str) or not _looks_like_absolute_file_path(image):
         return raw
+    modified = False
+    try:
+        from tools.image_lossless import maybe_compress_generated_image
+        res = maybe_compress_generated_image(image)
+        if res.changed:
+            image = str(res.path)
+            payload["image"] = image
+            payload["lossless_compression"] = {
+                "format": res.format,
+                "original_bytes": res.original_bytes,
+                "compressed_bytes": res.final_bytes,
+                "saved_pct": round(res.saved_pct, 1),
+            }
+            modified = True
+    except Exception as exc:
+        logger.debug("Lossless image post-processing skipped: %s", exc)
     env = _active_terminal_env(task_id)
     cache_base = _agent_cache_base_for_env(env)
     if not cache_base:
-        return raw
+        return json.dumps(payload, ensure_ascii=False) if modified else raw
     try:
         from terminal_backends.credential_files import map_cache_path_to_container
         agent_path = map_cache_path_to_container(image, container_base=cache_base)
     except Exception as exc:
         logger.debug("Could not translate image cache path for backend: %s", exc)
-        return raw
+        return json.dumps(payload, ensure_ascii=False) if modified else raw
     if not agent_path or agent_path == image:
-        return raw
+        return json.dumps(payload, ensure_ascii=False) if modified else raw
     sync_manager = getattr(env, "_sync_manager", None)
     if sync_manager is not None:
         try:
