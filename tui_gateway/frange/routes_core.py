@@ -79,12 +79,74 @@ def _clean_note(val: Any) -> Any:
     return (val[:idx] if idx >= 0 else val).strip()
 
 
-def _dispatch_rpc_sync(method: str, params: dict[str, Any] | None = None) -> Any:
-    """Invoke a ``tui_gateway.server`` JSON-RPC handler in-process (worker-thread safe)."""
+_BOUND_RUNNER: Any = None
+_AUTH_CONN: Any = None
+
+
+def bind_runner(runner: Any) -> None:
+    global _BOUND_RUNNER, _AUTH_CONN
+    _BOUND_RUNNER = runner
+    _AUTH_CONN = None
+
+
+class _NullTransport:
+    desktop_local = True
+
+    def write(self, _frame: Any) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+
+def _ensure_authority_connection() -> tuple[Any, Any]:
+    global _AUTH_CONN
+    transport = _NullTransport()
+    runner = _BOUND_RUNNER
+    authority = getattr(runner, "session_authority", None) if runner is not None else None
+    if authority is None:
+        return None, transport
+    if _AUTH_CONN is not None and getattr(_AUTH_CONN, "authority", None) is authority:
+        return _AUTH_CONN, getattr(_AUTH_CONN, "transport", transport)
+    try:
+        from gateway.session_controls import AuthorityConnection
+        from gateway.session_contract import OPERATOR_CAPABILITIES
+        caps = sorted(OPERATOR_CAPABILITIES)
+    except Exception:
+        from gateway.session_controls import AuthorityConnection
+        caps = ["session:read", "session:write", "session:create", "session:delete", "profile:read", "profile:write", "groups:read", "groups:write"]
+    _AUTH_CONN = AuthorityConnection(
+        authority,
+        transport,
+        {
+            "user_id": "frange",
+            "provider": "local",
+            "profile_id": getattr(authority, "profile_id", ""),
+            "capabilities": caps,
+            "native_bootstrap": True,
+            "profile_scope": "all",
+        },
+        operator=True,
+    )
+    return _AUTH_CONN, transport
+
+
+async def dispatch_rpc(method: str, params: dict[str, Any] | None = None) -> Any:
+    """Invoke a gateway JSON-RPC method through the real ``AuthorityConnection`` + legacy fallback."""
     from tui_gateway import server as gw_server
+    from tui_gateway.ws_legacy_fallback import dispatch_legacy
 
     req = {"id": f"frange-{time.monotonic_ns()}", "method": method, "params": params or {}}
-    resp = gw_server.dispatch(req, transport=None)
+    conn, transport = _ensure_authority_connection()
+    if conn is not None:
+        from gateway.session_authorities import owner_scope
+        with owner_scope(conn.authority):
+            resp = await conn.dispatch(req)
+            err = resp.get("error") if isinstance(resp, dict) else None
+            if isinstance(err, dict) and err.get("code") == -32601 and method in getattr(gw_server, "_methods", {}):
+                resp = await asyncio.to_thread(dispatch_legacy, gw_server, req, transport, conn.actor)
+    else:
+        resp = await asyncio.to_thread(gw_server.dispatch, req, transport)
     if not isinstance(resp, dict):
         return {}
     if resp.get("error"):
@@ -92,10 +154,6 @@ def _dispatch_rpc_sync(method: str, params: dict[str, Any] | None = None) -> Any
         msg = err.get("message") if isinstance(err, dict) else str(err)
         raise RuntimeError(msg or f"RPC {method} failed")
     return resp.get("result") if "result" in resp else resp
-
-
-async def dispatch_rpc(method: str, params: dict[str, Any] | None = None) -> Any:
-    return await asyncio.to_thread(_dispatch_rpc_sync, method, params)
 
 
 def _read_yaml(path: Path) -> dict[str, Any]:
@@ -162,6 +220,7 @@ def _copy_env_key(root_home: Path, target_home: Path, key_name: str) -> None:
 def register_core_routes(app_routes: list, *, runner: Any, cache: SwrCache, hub: FrangePushHub, port: int, token: str) -> None:
     from starlette.routing import Route
 
+    bind_runner(runner)
     started_at = time.time()
 
     async def health(_req: Request) -> JSONResponse:

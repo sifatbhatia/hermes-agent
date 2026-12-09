@@ -42,14 +42,27 @@ def collect_bot_presence(runner: Any) -> dict[str, str]:
     if runner is None:
         return result
     authorities: list[Any] = []
-    primary = getattr(runner, "session_authority", None)
-    if primary is not None:
-        authorities.append(primary)
+    seen_ids: set[int] = set()
+
+    def _add(auth: Any) -> None:
+        if auth is not None and id(auth) not in seen_ids:
+            seen_ids.add(id(auth))
+            authorities.append(auth)
+
+    try:
+        from gateway.session_authorities import all_authorities
+        for a in all_authorities(runner):
+            _add(a)
+    except Exception:
+        pass
+    _add(getattr(runner, "session_authority", None))
     extra = getattr(runner, "_profile_authorities", None) or getattr(runner, "profile_authorities", None)
     if isinstance(extra, dict):
-        authorities.extend(extra.values())
+        for a in extra.values():
+            _add(a)
     elif isinstance(extra, (list, tuple, set)):
-        authorities.extend(extra)
+        for a in extra:
+            _add(a)
 
     rank = {"needsAnswer": 3, "working": 2, "idle": 1, "unknown": 0}
     for auth in authorities:
