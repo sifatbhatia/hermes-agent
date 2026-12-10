@@ -36,6 +36,7 @@ from .routes_threads import (
 from .state import (
     RpcError,
     dispatch_rpc,
+    ensure_subscribed,
     get_registry,
     get_transport,
     learn_fences,
@@ -189,6 +190,10 @@ def register_agui_routes(app_routes: list, *, cache: SwrCache, hub: FrangePushHu
             session_id = str(rec["sessionId"])
             profile = rec.get("profile")
 
+            # Guarantee AuthorityConnection is subscribed to this session before submit/mutate
+            # (prevents `permission_denied` / SUBSCRIPTION_REQUIRED on tabs opened before a gateway restart).
+            await ensure_subscribed(session_id, profile=profile)
+
             # Optional Fusion routing before submit (works on default + all 16 bots!)
             fusion_cfg = rec.get("fusion") if isinstance(rec.get("fusion"), dict) else None
             if fusion_cfg and isinstance(fusion_cfg.get("lead"), dict) and isinstance(fusion_cfg.get("sidekick"), dict):
@@ -265,7 +270,11 @@ def register_agui_routes(app_routes: list, *, cache: SwrCache, hub: FrangePushHu
                 try:
                     receipt = await _submit()
                 except RpcError as exc:
-                    if "unknown_execution" in str(exc).lower() and await resolve_unknown_executions(session_id, profile=profile):
+                    msg = str(exc).lower()
+                    if "permission_denied" in msg or "subscription" in msg:
+                        await ensure_subscribed(session_id, profile=profile, force=True)
+                        receipt = await _submit()
+                    elif "unknown_execution" in msg and await resolve_unknown_executions(session_id, profile=profile):
                         receipt = await _submit()
                     else:
                         raise

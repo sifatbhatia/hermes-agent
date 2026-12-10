@@ -213,6 +213,8 @@ _TRANSPORT = FrangeEventTransport()
 _REGISTRY = ThreadRegistry()
 _FENCES_LOCK = threading.Lock()
 _FENCES: dict[str, tuple[int, int]] = {}  # session_id -> (revision, execution_generation)
+_SUBSCRIBED_LOCK = threading.Lock()
+_SUBSCRIBED: set[tuple[str, str]] = set()  # (profile_or_default, session_id)
 _TOOL_RESULTS_LOCK = threading.Lock()
 _TOOL_RESULTS: dict[str, dict[str, str]] = {}  # session_id -> {tool_call_id: content}
 
@@ -268,6 +270,32 @@ def bind_runner(runner: Any) -> None:
     global _BOUND_RUNNER, _AUTH_CONN
     _BOUND_RUNNER = runner
     _AUTH_CONN = None
+    with _SUBSCRIBED_LOCK:
+        _SUBSCRIBED.clear()
+
+
+def mark_subscribed(session_id: str, *, profile: str | None = None) -> None:
+    if not session_id:
+        return
+    with _SUBSCRIBED_LOCK:
+        _SUBSCRIBED.add((profile or "default", session_id))
+
+
+async def ensure_subscribed(session_id: str, *, profile: str | None = None, force: bool = False) -> None:
+    """Guarantee ``AuthorityConnection`` holds an active subscription for ``session_id`` before submit/mutate."""
+    key = (profile or "default", session_id)
+    if not force:
+        with _SUBSCRIBED_LOCK:
+            if key in _SUBSCRIBED:
+                return
+    resumed = await dispatch_rpc(
+        "session.resume",
+        {"session_id": session_id, "omit_messages": True},
+        profile=profile,
+    )
+    if isinstance(resumed, dict):
+        learn_fences(session_id, resumed)
+    mark_subscribed(session_id, profile=profile)
 
 
 def ensure_authority_connection() -> tuple[Any, FrangeEventTransport]:
@@ -450,9 +478,14 @@ async def mutate_session(
             raise
 
     try:
+        await ensure_subscribed(session_id, profile=profile)
         res = await _attempt_with_fences()
     except RpcError as exc:
-        if "unknown_execution" in str(exc).lower() and await resolve_unknown_executions(session_id, profile=profile):
+        msg = str(exc).lower()
+        if "permission_denied" in msg or "subscription" in msg or "not found" in msg:
+            await ensure_subscribed(session_id, profile=profile, force=True)
+            res = await _attempt_with_fences()
+        elif "unknown_execution" in msg and await resolve_unknown_executions(session_id, profile=profile):
             res = await _attempt_with_fences()
         else:
             raise

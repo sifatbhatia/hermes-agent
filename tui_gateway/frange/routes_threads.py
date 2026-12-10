@@ -23,11 +23,13 @@ from .routes_media import register_media_path, rewrite_agent_media
 from .state import (
     RpcError,
     dispatch_rpc,
+    ensure_subscribed,
     get_fences,
     get_registry,
     get_tool_result,
     get_transport,
     learn_fences,
+    mark_subscribed,
     mutate_session,
     resolve_unknown_executions,
     store_tool_results,
@@ -410,6 +412,7 @@ async def _adopt_resumed(
 ) -> dict[str, Any]:
     sid = str(resumed.get("session_id") or thread_id)
     learn_fences(sid, resumed)
+    mark_subscribed(sid, profile=profile)
     reg = get_registry()
     existing = reg.get(thread_id) or reg.by_session(sid) or {}
     rec = {
