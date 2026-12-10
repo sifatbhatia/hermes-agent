@@ -24,6 +24,12 @@ from .auth import pairing_links
 from .cache import SwrCache
 from .presence import collect_bot_presence
 from .push_sse import FrangePushHub
+from .state import (
+    bind_runner,
+    dispatch_rpc,
+    get_registry,
+    mutate_session,
+)
 
 PROFILE_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 PROVIDER_DEFAULT_URL = {
@@ -77,90 +83,6 @@ def _clean_note(val: Any) -> Any:
         return val
     idx = val.find("[Companion app]")
     return (val[:idx] if idx >= 0 else val).strip()
-
-
-_BOUND_RUNNER: Any = None
-_AUTH_CONN: Any = None
-
-
-def bind_runner(runner: Any) -> None:
-    global _BOUND_RUNNER, _AUTH_CONN
-    _BOUND_RUNNER = runner
-    _AUTH_CONN = None
-
-
-class _NullTransport:
-    desktop_local = True
-
-    def write(self, _frame: Any) -> None:
-        pass
-
-    def close(self) -> None:
-        pass
-
-
-def _ensure_authority_connection() -> tuple[Any, Any]:
-    global _AUTH_CONN
-    transport = _NullTransport()
-    runner = _BOUND_RUNNER
-    authority = getattr(runner, "session_authority", None) if runner is not None else None
-    if authority is None:
-        return None, transport
-    if _AUTH_CONN is not None and getattr(_AUTH_CONN, "authority", None) is authority:
-        return _AUTH_CONN, getattr(_AUTH_CONN, "transport", transport)
-    try:
-        from gateway.session_controls import AuthorityConnection
-        from gateway.session_contract import OPERATOR_CAPABILITIES
-        caps = sorted(OPERATOR_CAPABILITIES)
-    except Exception:
-        from gateway.session_controls import AuthorityConnection
-        caps = ["session:read", "session:write", "session:create", "session:delete", "profile:read", "profile:write", "groups:read", "groups:write"]
-    _AUTH_CONN = AuthorityConnection(
-        authority,
-        transport,
-        {
-            "user_id": "frange",
-            "provider": "local",
-            "profile_id": getattr(authority, "profile_id", ""),
-            "capabilities": caps,
-            "native_bootstrap": True,
-            "profile_scope": "all",
-        },
-        operator=True,
-    )
-    # Register as a native legacy transport so `session.list (scope=stored)` lists local conversations.
-    try:
-        native_map = getattr(authority, "_native_legacy_transports", None)
-        if isinstance(native_map, dict):
-            native_map[_AUTH_CONN.actor.transport_id] = _AUTH_CONN.actor
-    except Exception:
-        pass
-    return _AUTH_CONN, transport
-
-
-async def dispatch_rpc(method: str, params: dict[str, Any] | None = None) -> Any:
-    """Invoke a gateway JSON-RPC method through the real ``AuthorityConnection`` + legacy fallback."""
-    from tui_gateway import server as gw_server
-    from tui_gateway.ws_legacy_fallback import dispatch_legacy
-
-    req = {"id": f"frange-{time.monotonic_ns()}", "method": method, "params": params or {}}
-    conn, transport = _ensure_authority_connection()
-    if conn is not None:
-        from gateway.session_authorities import owner_scope
-        with owner_scope(conn.authority):
-            resp = await conn.dispatch(req)
-            err = resp.get("error") if isinstance(resp, dict) else None
-            if isinstance(err, dict) and err.get("code") == -32601 and method in getattr(gw_server, "_methods", {}):
-                resp = await asyncio.to_thread(dispatch_legacy, gw_server, req, transport, conn.actor)
-    else:
-        resp = await asyncio.to_thread(gw_server.dispatch, req, transport)
-    if not isinstance(resp, dict):
-        return {}
-    if resp.get("error"):
-        err = resp["error"]
-        msg = err.get("message") if isinstance(err, dict) else str(err)
-        raise RuntimeError(msg or f"RPC {method} failed")
-    return resp.get("result") if "result" in resp else resp
 
 
 def _read_yaml(path: Path) -> dict[str, Any]:
@@ -233,9 +155,11 @@ def register_core_routes(app_routes: list, *, runner: Any, cache: SwrCache, hub:
     async def health(_req: Request) -> JSONResponse:
         return JSONResponse({
             "ok": True,
+            "gateway": True,
             "hermes": "running",
             "native": True,
             "push": True,
+            "service": "hermes-native-frange",
             "uptimeSeconds": int(time.time() - started_at),
         })
 
@@ -312,7 +236,9 @@ def register_core_routes(app_routes: list, *, runner: Any, cache: SwrCache, hub:
             sid = str(body.get("sessionId") or "").strip()
             if not sid:
                 return JSONResponse({"error": "missing sessionId"}, status_code=400)
-            await dispatch_rpc("session.mutate", {"session_id": sid, "action": "delete"})
+            rec = get_registry().get(sid) or get_registry().by_session(sid) or {}
+            await mutate_session(rec.get("sessionId") or sid, "delete", {}, profile=rec.get("profile"))
+            get_registry().remove(sid)
             cache.invalidate("sessions")
             hub.publish("sessions")
             return JSONResponse({"ok": True})
@@ -520,11 +446,11 @@ def register_core_routes(app_routes: list, *, runner: Any, cache: SwrCache, hub:
 
     async def threads_list(_req: Request) -> JSONResponse:
         presence = collect_bot_presence(runner)
-        # Every profile authority in-process is already connected with zero cold WS attaches.
-        rows = [
-            {"threadId": f"profile:{name}", "sessionId": f"profile:{name}", "profile": name, "profileConnected": True, "presence": st}
-            for name, st in presence.items()
-        ]
+        rows = [{**r, "profileConnected": True} for r in get_registry().list()]
+        seen_profiles = {r.get("profile") for r in rows if r.get("profile")}
+        for name, st in presence.items():
+            if name not in seen_profiles:
+                rows.append({"threadId": f"profile:{name}", "sessionId": f"profile:{name}", "profile": name, "profileConnected": True, "presence": st})
         return JSONResponse({"threads": rows})
 
     app_routes.extend([

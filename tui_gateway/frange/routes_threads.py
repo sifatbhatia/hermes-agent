@@ -1,0 +1,700 @@
+"""Native Interfrange thread lifecycle, bot chat open, history expansion, model/fusion,
+steer/interrupt, and HITL prompt routes.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote, unquote
+
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+
+from .cache import SwrCache
+from .fusion import fusion_defaults, resolve_fusion_key
+from .push_sse import FrangePushHub
+from .routes_media import register_media_path, rewrite_agent_media
+from .state import (
+    RpcError,
+    dispatch_rpc,
+    get_fences,
+    get_registry,
+    get_tool_result,
+    get_transport,
+    learn_fences,
+    mutate_session,
+    resolve_unknown_executions,
+    store_tool_results,
+)
+from .widgets import extract_widget_id, split_cards_and_text
+
+_BROWSER_TOOLS = {
+    "browser_exec", "browser_cdp", "browser_navigate", "browser_click",
+    "browser_type", "browser_snapshot", "browser_scroll", "browser_back",
+    "browser_press", "browser_vision",
+}
+_STEP_COMMENT_RE = re.compile(r"^\s*#\s*(.+?)\s*$")
+_URL_HINT_RE = re.compile(r"https?://[^\s'\"`)\]>]+", re.IGNORECASE)
+_REACT_TOOL = "react_to_message"
+_MACHINERY_KINDS = {"cron_prompt", "async_delegation_complete", "heartbeat", "automation", "system_notice"}
+
+
+def is_browser_tool(name: str | None) -> bool:
+    if not name:
+        return False
+    clean = re.sub(r"^hermes_", "", str(name)).strip().lower()
+    return clean in _BROWSER_TOOLS
+
+
+def extract_browser_label(args: Any) -> str:
+    if isinstance(args, str):
+        for line in args.splitlines()[:8]:
+            s = line.strip()
+            if not s:
+                continue
+            m = _STEP_COMMENT_RE.match(s)
+            if m:
+                return m.group(1)[:90]
+            break
+        return "Using browser…"
+    if isinstance(args, dict):
+        if isinstance(args.get("code"), str):
+            return extract_browser_label(args["code"])
+        if isinstance(args.get("url"), str) and args["url"].strip():
+            return f"Opening {args['url'].strip()[:60]}"
+        if isinstance(args.get("action"), str) and args["action"].strip():
+            return f"Browser: {args['action'].strip()}"
+    return "Using browser…"
+
+
+def extract_browser_url_hint(args: Any) -> str:
+    if isinstance(args, str):
+        m = _URL_HINT_RE.search(args)
+        return m.group(0)[:240] if m else ""
+    if isinstance(args, dict):
+        if isinstance(args.get("url"), str) and args["url"].strip():
+            return args["url"].strip()[:240]
+        if isinstance(args.get("code"), str):
+            return extract_browser_url_hint(args["code"])
+    return ""
+
+
+def _find_persisted_snapshot(session_id: str, ts_hint: float | None = None) -> str:
+    sid = (session_id or "").strip()
+    if not sid or sid == "latest":
+        return ""
+    safe_id = re.sub(r"[^A-Za-z0-9_-]", "_", sid)[:32] or "session"
+    prefix = f"browser_live_{safe_id}_"
+    target_ms = (
+        int(round(ts_hint * 1000)) if (ts_hint is not None and ts_hint < 1e12)
+        else (int(round(ts_hint)) if ts_hint is not None else None)
+    )
+    homes: list[Path] = []
+    for raw in (
+        os.environ.get("HERMES_HOME"),
+        str(Path(os.environ["LOCALAPPDATA"]) / "hermes") if os.environ.get("LOCALAPPDATA") else None,
+        str(Path.home() / ".hermes"),
+    ):
+        if raw:
+            p = Path(raw)
+            if p not in homes and p.exists():
+                homes.append(p)
+    dirs: list[Path] = []
+    for h in homes:
+        d = h / "cache" / "screenshots"
+        if d.is_dir():
+            dirs.append(d)
+        profs = h / "profiles"
+        if profs.is_dir():
+            for entry in profs.iterdir():
+                sub = entry / "cache" / "screenshots"
+                if sub.is_dir():
+                    dirs.append(sub)
+
+    best_path = ""
+    best_delta = 10**18
+    latest_ts = -1
+    for d in dirs:
+        try:
+            for f in d.iterdir():
+                name = f.name
+                if not name.startswith(prefix) or not name.endswith(".jpg"):
+                    continue
+                try:
+                    fts = int(name[len(prefix):-4])
+                except ValueError:
+                    continue
+                if target_ms is not None:
+                    delta = abs(fts - target_ms)
+                    if delta <= 15_000 and delta < best_delta:
+                        best_delta = delta
+                        best_path = str(f)
+                elif fts > latest_ts:
+                    latest_ts = fts
+                    best_path = str(f)
+        except OSError:
+            continue
+    return best_path
+
+
+def _try_parse_json_obj(raw: Any) -> dict[str, Any] | None:
+    if isinstance(raw, dict):
+        return raw
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    candidates: list[str] = []
+    if s.startswith("{"):
+        candidates.append(s)
+    fb, lb = s.find("{"), s.rfind("}")
+    if fb >= 0 and lb > fb:
+        sl = s[fb:lb + 1]
+        if sl != s:
+            candidates.append(sl)
+    for cand in candidates:
+        try:
+            parsed = json.loads(cand)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+    return None
+
+
+def build_browser_live_activity(
+    session_id: str,
+    *,
+    active: bool,
+    args: Any = None,
+    result: Any = None,
+    fallback_label: str = "",
+    fallback_url: str = "",
+    ts: float | None = None,
+) -> dict[str, Any]:
+    sid = session_id or "latest"
+    enc = quote(sid, safe="")
+    endpoints = {
+        "frameUrl": f"/api/browser/live/{enc}/frame",
+        "statusUrl": f"/api/browser/live/{enc}/status",
+        "inputUrl": f"/api/browser/live/{enc}/input",
+    }
+    if active:
+        return {
+            "sessionId": sid,
+            "active": True,
+            "interactive": True,
+            "label": extract_browser_label(args) or fallback_label or "Using browser…",
+            "url": extract_browser_url_hint(args) or fallback_url,
+            "title": "",
+            **endpoints,
+        }
+
+    obj = _try_parse_json_obj(result)
+    meta = obj.get("live_browser") if (isinstance(obj, dict) and isinstance(obj.get("live_browser"), dict)) else {}
+    res_sid = str(meta.get("session_id") or "").strip() or sid
+    err_text = (
+        (isinstance(result, str) and bool(re.search(r"could not be started|is not installed|timed out|failed", result, re.I)))
+        or (isinstance(obj, dict) and bool(str(obj.get("error") or "").strip()))
+    )
+    if isinstance(meta.get("success"), bool):
+        success = meta["success"]
+    elif isinstance(obj, dict) and isinstance(obj.get("success"), bool):
+        success = obj["success"]
+    else:
+        success = not err_text
+
+    snap_path = str(meta.get("snapshot_path") or (obj.get("screenshot_path") if isinstance(obj, dict) else "") or "").strip()
+    if not snap_path and success:
+        snap_path = _find_persisted_snapshot(res_sid, ts)
+    reg = register_media_path(snap_path) if snap_path else None
+
+    title = str(meta.get("title") or "").strip()
+    url = str(meta.get("url") or "").strip() or fallback_url
+    label = str(meta.get("label") or "").strip() or title or fallback_label or "Finished browsing"
+    out: dict[str, Any] = {
+        "sessionId": res_sid,
+        "active": False,
+        "interactive": True,
+        "label": label,
+        "url": url,
+        "title": title,
+        "success": success,
+        **endpoints,
+    }
+    if reg:
+        out["snapshotUrl"] = reg["apiPath"]
+    return out
+
+
+def _normalize_reactions(raw: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for r in raw:
+        if isinstance(r, str) and r.strip():
+            out.append({"emoji": r.strip()})
+        elif isinstance(r, dict) and r.get("emoji"):
+            out.append({"emoji": str(r["emoji"]), **({"by": str(r["by"])} if r.get("by") else {})})
+    return out
+
+
+def _clean_companion_note(text: str) -> str:
+    idx = text.find("\n\n[Companion app]")
+    return text[:idx] if idx >= 0 else text
+
+
+def to_agui_messages(rows: list[dict[str, Any]], session_id: str, *, lazy_tools: bool = False) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    cached_tools: dict[str, str] = {}
+    last_widget_id: str | None = None
+
+    for idx, row in enumerate(rows):
+        if not isinstance(row, dict):
+            continue
+        rid = f"h-{row['row_id']}" if row.get("row_id") is not None else f"h-{idx}"
+        role = str(row.get("role") or "")
+        text = str(row.get("text") if isinstance(row.get("text"), str) else (row.get("content") if isinstance(row.get("content"), str) else ""))
+        ts = row.get("timestamp")
+        disp_kind = row.get("display_kind")
+        disp_meta = row.get("display_metadata") if isinstance(row.get("display_metadata"), dict) else {}
+        reactions = _normalize_reactions(disp_meta.get("reactions"))
+        reacted = {"reactions": reactions} if reactions else {}
+
+        if disp_kind == "hidden":
+            continue
+        if disp_kind in _MACHINERY_KINDS and role == "user":
+            out.append({
+                "id": rid,
+                "role": "system",
+                "tone": "machinery",
+                "summary": str(disp_meta.get("display_text") or disp_kind or "Background notice"),
+                "detail": text.strip()[:4000],
+                **({"ts": ts} if ts is not None else {}),
+            })
+            continue
+
+        if role == "user":
+            last_widget_id = None
+            cleaned = _clean_companion_note(text)
+            if cleaned.strip():
+                out.append({"id": rid, "role": "user", "content": cleaned, **({"ts": ts} if ts is not None else {}), **reacted})
+        elif role == "assistant":
+            reasoning = row.get("reasoning")
+            if isinstance(reasoning, str) and reasoning.strip():
+                out.append({"id": f"{rid}-r", "role": "reasoning", "content": reasoning, **({"ts": ts} if ts is not None else {})})
+            if text.strip():
+                rewritten = rewrite_agent_media(text)
+                pieces = split_cards_and_text(rewritten, fallback_widget_id=last_widget_id)
+                part_n = 0
+                for piece in pieces:
+                    if piece["kind"] == "text" and piece["text"].strip():
+                        pid = rid if part_n == 0 else f"{rid}-p{part_n}"
+                        out.append({
+                            "id": pid,
+                            "role": "assistant",
+                            "content": piece["text"].strip(),
+                            **({"ts": ts} if ts is not None else {}),
+                            **(reacted if part_n == 0 else {}),
+                        })
+                        part_n += 1
+                    elif piece["kind"] == "activity":
+                        out.append({
+                            "id": f"{rid}-ui{piece['index']}",
+                            "role": "activity",
+                            "activityType": "open-generative-ui",
+                            "activityContent": piece["content"],
+                            **({"ts": ts} if ts is not None else {}),
+                        })
+        elif role == "tool":
+            tname = str(row.get("name") or row.get("tool_name") or "tool")
+            if tname == _REACT_TOOL:
+                continue
+            if tname == "widget":
+                wid = extract_widget_id(text)
+                if wid:
+                    last_widget_id = wid
+            call_id = str(row.get("tool_call_id") or f"{rid}-t")
+            args = row.get("args") if row.get("args") is not None else ({"context": row["context"]} if row.get("context") else {})
+            out.append({
+                "id": rid,
+                "role": "assistant",
+                **({"ts": ts} if ts is not None else {}),
+                "toolCalls": [{"id": call_id, "type": "function", "function": {"name": tname, "arguments": json.dumps(args, ensure_ascii=False)}}],
+            })
+            capped = text[:20_000]
+            if lazy_tools and len(capped) > 800:
+                cached_tools[call_id] = capped
+                out.append({"id": f"{rid}-res", "role": "tool", "toolCallId": call_id, "content": "", "contentPending": True})
+            else:
+                out.append({"id": f"{rid}-res", "role": "tool", "toolCallId": call_id, "content": capped})
+
+            if is_browser_tool(tname):
+                card = build_browser_live_activity(
+                    session_id,
+                    active=False,
+                    args=args,
+                    result=text,
+                    fallback_label=extract_browser_label(args),
+                    fallback_url=extract_browser_url_hint(args),
+                    ts=float(ts) if isinstance(ts, (int, float)) else None,
+                )
+                if card.get("snapshotUrl") or card.get("url") or card.get("title"):
+                    out.append({
+                        "id": f"{rid}-browser",
+                        "role": "activity",
+                        "activityType": "hermes-browser-live",
+                        "activityContent": card,
+                        **({"ts": ts} if ts is not None else {}),
+                    })
+
+    if cached_tools:
+        store_tool_results(session_id, cached_tools)
+    return out
+
+
+async def _fetch_history_rows(session_id: str, *, profile: str | None = None, max_rows: int = 300) -> list[dict[str, Any]]:
+    pages: list[list[dict[str, Any]]] = []
+    cursor: str | None = None
+    total = 0
+    for _ in range(4):
+        params: dict[str, Any] = {"session_id": session_id, "order": "latest", "limit": 200, "inline_images": True}
+        if cursor:
+            params["cursor"] = cursor
+        page = await dispatch_rpc("session.transcript", params, profile=profile)
+        rows = page.get("rows") if isinstance(page, dict) and isinstance(page.get("rows"), list) else []
+        cut = -1
+        for i, r in enumerate(rows):
+            if isinstance(r, dict) and r.get("row_kind") == "compaction":
+                cut = i
+        pages.append(rows[cut + 1:] if cut != -1 else rows)
+        total += len(rows)
+        cursor = page.get("next_cursor") if isinstance(page, dict) else None
+        if cut != -1 or not cursor or total >= max_rows:
+            break
+    pages.reverse()
+    flat: list[dict[str, Any]] = []
+    for p in pages:
+        flat.extend(p)
+    return flat[-max_rows:]
+
+
+async def ensure_thread_record(thread_id: str) -> dict[str, Any]:
+    reg = get_registry()
+    rec = reg.get(thread_id)
+    if rec:
+        return rec
+    # If thread_id itself is already a stored Hermes session id, bind it directly.
+    if thread_id.startswith(("local-", "tg-", "dc-", "api-")):
+        return reg.put({"threadId": thread_id, "sessionId": thread_id, "createdAt": int(time.time() * 1000)})
+    created = await dispatch_rpc("session.create", {"follow_profile_config": True})
+    sid = str((created or {}).get("session_id") or thread_id)
+    learn_fences(sid, created)
+    return reg.put({"threadId": thread_id, "sessionId": sid, "createdAt": int(time.time() * 1000)})
+
+
+async def _adopt_resumed(
+    thread_id: str,
+    resumed: dict[str, Any],
+    *,
+    profile: str | None = None,
+    status_only: bool = False,
+    lazy_tools: bool = False,
+) -> dict[str, Any]:
+    sid = str(resumed.get("session_id") or thread_id)
+    learn_fences(sid, resumed)
+    reg = get_registry()
+    existing = reg.get(thread_id) or reg.by_session(sid) or {}
+    rec = {
+        **existing,
+        "threadId": thread_id,
+        "sessionId": sid,
+        "createdAt": existing.get("createdAt") or int(time.time() * 1000),
+    }
+    if profile:
+        rec["profile"] = profile
+    reg.put(rec)
+
+    active_subagents: list[str] = []
+    pending_subagents = False
+    try:
+        roster = await dispatch_rpc("subagent.list", {"session_id": sid}, profile=profile)
+        children = (roster or {}).get("subagents") or []
+        active_subagents = [str(c["subagent_id"]) for c in children if isinstance(c, dict) and c.get("status") == "running" and c.get("subagent_id")]
+        pending_subagents = any(isinstance(c, dict) and c.get("status") in ("queued", "running") for c in children)
+    except Exception:
+        pass
+
+    rows = [] if status_only else await _fetch_history_rows(sid, profile=profile)
+    messages = to_agui_messages(rows, sid, lazy_tools=lazy_tools)
+    info = dict(resumed.get("info") or {}) if isinstance(resumed.get("info"), dict) else {}
+    has_fusion = bool(rec.get("fusion"))
+    info.update({
+        "fusion_active": has_fusion,
+        "fusion_routing": has_fusion,
+        "active_subagents": active_subagents,
+    })
+    return {
+        "threadId": thread_id,
+        "sessionId": sid,
+        "messages": messages,
+        "running": bool(resumed.get("running")) or pending_subagents,
+        "info": info,
+    }
+
+
+def register_thread_routes(app_routes: list, *, cache: SwrCache, hub: FrangePushHub) -> None:
+    from starlette.routing import Route
+
+    async def open_thread(req: Request) -> JSONResponse:
+        try:
+            body = await req.json()
+            sid = str(body.get("sessionId") or body.get("threadId") or "").strip()
+            if not sid:
+                return JSONResponse({"error": "sessionId required"}, status_code=400)
+            status_only = body.get("statusOnly") is True
+            lazy_tools = body.get("lazyTools") is True
+            rec = get_registry().get(sid) or get_registry().by_session(sid) or {}
+            profile = rec.get("profile")
+            resumed = await dispatch_rpc(
+                "session.resume",
+                {"session_id": rec.get("sessionId") or sid, "omit_messages": True},
+                profile=profile,
+            )
+            payload = await _adopt_resumed(sid, resumed, profile=profile, status_only=status_only, lazy_tools=lazy_tools)
+            return JSONResponse(payload)
+        except Exception as exc:
+            return JSONResponse({"error": str(exc)}, status_code=502)
+
+    async def open_bot(req: Request) -> JSONResponse:
+        try:
+            body = await req.json()
+            prof_raw = str(body.get("profile") or "").strip()
+            bot_profile = None if (not prof_raw or prof_raw == "default") else prof_raw
+            status_only = body.get("statusOnly") is True
+            lazy_tools = body.get("lazyTools") is True
+            try:
+                resumed = await dispatch_rpc("session.resume", {"title": "Bot Chat", "omit_messages": True}, profile=bot_profile)
+            except RpcError as exc:
+                if "not_found" not in str(exc).lower() and "not found" not in str(exc).lower():
+                    raise
+                if status_only:
+                    return JSONResponse({"threadId": "", "sessionId": "", "messages": [], "running": False, "info": {}})
+                created = await dispatch_rpc(
+                    "session.create",
+                    {"title": "Bot Chat", "hidden": True, "follow_profile_config": True},
+                    profile=bot_profile,
+                )
+                resumed = await dispatch_rpc(
+                    "session.resume",
+                    {"session_id": created["session_id"], "omit_messages": True},
+                    profile=bot_profile,
+                )
+            tid = str(resumed.get("stored_session_id") or resumed.get("session_id") or "")
+            payload = await _adopt_resumed(tid, resumed, profile=bot_profile, status_only=status_only, lazy_tools=lazy_tools)
+            return JSONResponse(payload)
+        except Exception as exc:
+            return JSONResponse({"error": str(exc)}, status_code=502)
+
+    async def tool_result_get(req: Request) -> JSONResponse:
+        sid = (req.query_params.get("sessionId") or "").strip()
+        call_id = (req.query_params.get("toolCallId") or "").strip()
+        val = get_tool_result(sid, call_id)
+        if val is None:
+            return JSONResponse({"error": "no stored output for that tool call"}, status_code=404)
+        return JSONResponse({"content": val})
+
+    async def thread_model_get(req: Request) -> JSONResponse:
+        try:
+            tid = (req.query_params.get("threadId") or "").strip()
+            refresh = req.query_params.get("refresh") == "1"
+            rec = await ensure_thread_record(tid) if tid else {}
+            sid = rec.get("sessionId") or tid
+            profile = rec.get("profile")
+            params: dict[str, Any] = {}
+            if sid:
+                params["session_id"] = sid
+            if refresh:
+                params["refresh"] = True
+            res = await dispatch_rpc("model.options", params, profile=profile)
+            return JSONResponse(res if isinstance(res, dict) else {})
+        except Exception as exc:
+            return JSONResponse({"error": str(exc)}, status_code=502)
+
+    async def thread_model_post(req: Request) -> JSONResponse:
+        try:
+            body = await req.json()
+            tid = str(body.get("threadId") or "").strip()
+            rec = await ensure_thread_record(tid)
+            payload: dict[str, Any] = {"model": str(body.get("model") or "")}
+            if body.get("provider"):
+                payload["provider"] = str(body["provider"])
+            res = await mutate_session(rec["sessionId"], "model", payload, profile=rec.get("profile"))
+            if rec.get("fusion"):
+                get_registry().set_fusion(rec["sessionId"], None)
+            return JSONResponse(res)
+        except Exception as exc:
+            return JSONResponse({"error": str(exc)}, status_code=502)
+
+    async def fusion_status(_req: Request) -> JSONResponse:
+        key = resolve_fusion_key()
+        return JSONResponse({"available": bool(key), "defaults": fusion_defaults()})
+
+    async def thread_fusion_post(req: Request) -> JSONResponse:
+        try:
+            body = await req.json()
+            tid = str(body.get("threadId") or "").strip()
+            if not tid:
+                return JSONResponse({"error": "Fusion needs a Hermes conversation"}, status_code=400)
+            rec = await ensure_thread_record(tid)
+            if body.get("enabled") is True:
+                if not resolve_fusion_key():
+                    return JSONResponse({"error": "Add OPENROUTER_API_KEY to the Hermes .env file to enable Fusion routing."}, status_code=400)
+                lead = body.get("lead")
+                sidekick = body.get("sidekick")
+                if not (isinstance(lead, dict) and lead.get("model") and lead.get("provider") and isinstance(sidekick, dict) and sidekick.get("model") and sidekick.get("provider")):
+                    return JSONResponse({"error": "Configure both Fusion models and providers"}, status_code=400)
+                fusion = {
+                    "lead": {"model": str(lead["model"]), "provider": str(lead["provider"])},
+                    "sidekick": {"model": str(sidekick["model"]), "provider": str(sidekick["provider"])},
+                }
+                await mutate_session(rec["sessionId"], "model", fusion["lead"], profile=rec.get("profile"))
+                get_registry().set_fusion(rec["sessionId"], fusion)
+                return JSONResponse({"enabled": True, **fusion})
+            if body.get("enabled") is False:
+                if isinstance(rec.get("fusion"), dict) and isinstance(rec["fusion"].get("lead"), dict):
+                    await mutate_session(rec["sessionId"], "model", rec["fusion"]["lead"], profile=rec.get("profile"))
+                get_registry().set_fusion(rec["sessionId"], None)
+                return JSONResponse({"enabled": False})
+            return JSONResponse({"error": "Set enabled to true or false"}, status_code=400)
+        except Exception as exc:
+            return JSONResponse({"error": str(exc)}, status_code=502)
+
+    async def thread_steer(req: Request) -> JSONResponse:
+        try:
+            body = await req.json()
+            tid = str(body.get("threadId") or "").strip()
+            text = str(body.get("text") or "")
+            rec = await ensure_thread_record(tid)
+            sid = rec["sessionId"]
+            profile = rec.get("profile")
+            _, gen = get_fences(sid)
+            last_err: Exception | None = None
+            for offset in (0, 1, 2):
+                try:
+                    res = await dispatch_rpc(
+                        "session.steer",
+                        {"session_id": sid, "text": text, "execution_generation": gen + offset},
+                        profile=profile,
+                    )
+                    learn_fences(sid, {"execution_generation": gen + offset})
+                    return JSONResponse(res if isinstance(res, dict) else {"status": "queued"})
+                except RpcError as exc:
+                    last_err = exc
+                    if isinstance(exc.data, dict) and "execution_generation" in exc.data:
+                        learn_fences(sid, exc.data)
+                    if "stale_generation" not in str(exc).lower():
+                        raise
+            raise last_err or RuntimeError("steer failed")
+        except Exception as exc:
+            return JSONResponse({"error": str(exc)}, status_code=502)
+
+    async def thread_interrupt(req: Request) -> JSONResponse:
+        try:
+            body = await req.json()
+            tid = str(body.get("threadId") or "").strip()
+            rec = await ensure_thread_record(tid)
+            sid = rec["sessionId"]
+            _, gen = get_fences(sid)
+            await dispatch_rpc("session.interrupt", {"session_id": sid, "execution_generation": gen}, profile=rec.get("profile"))
+            return JSONResponse({"ok": True})
+        except Exception as exc:
+            return JSONResponse({"error": str(exc)}, status_code=502)
+
+    async def prompts_respond(req: Request) -> JSONResponse:
+        try:
+            body = await req.json()
+            tid = str(body.get("threadId") or "").strip()
+            kind = "approval" if body.get("kind") == "approval" else "clarify"
+            prompt_id = str(body.get("promptId") or "")
+            value = str(body.get("value") or "")
+            rec = await ensure_thread_record(tid)
+            sid = rec["sessionId"]
+            gen = body.get("generation") if isinstance(body.get("generation"), int) else get_fences(sid)[1]
+            method = "approval.respond" if kind == "approval" else "clarify.respond"
+            key = "choice" if kind == "approval" else "response"
+            res = await dispatch_rpc(
+                method,
+                {"session_id": sid, "execution_generation": gen, "prompt_id": prompt_id, key: value},
+                profile=rec.get("profile"),
+            )
+            return JSONResponse(res if isinstance(res, dict) else {"ok": True})
+        except Exception as exc:
+            return JSONResponse({"error": str(exc)}, status_code=502)
+
+    async def list_requests(req: Request) -> JSONResponse:
+        sid = req.query_params.get("session_id")
+        return JSONResponse({"requests": get_transport().pending_requests(sid)})
+
+    async def answer_request(req: Request) -> JSONResponse:
+        try:
+            body = await req.json()
+            ok = get_transport().answer_request(str(body.get("id") or ""), body.get("result") or {})
+            return JSONResponse({"ok": ok}, status_code=200 if ok else 404)
+        except Exception as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
+    async def delete_thread(req: Request) -> JSONResponse:
+        try:
+            body = await req.json()
+            tid = str(body.get("threadId") or "").strip()
+            if tid:
+                get_registry().remove(tid)
+                cache.invalidate("sessions")
+                hub.publish("sessions")
+            return JSONResponse({"ok": True})
+        except Exception as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
+    async def refresh_runtime(req: Request) -> JSONResponse:
+        try:
+            tid = unquote(str(req.path_params.get("thread_id") or "")).strip()
+            body = await req.json()
+            rec = await ensure_thread_record(tid)
+            sid = rec["sessionId"]
+            profile = rec.get("profile")
+            mode = str(body.get("mode") or "mcp").strip().lower()
+            if mode == "mcp":
+                res = await dispatch_rpc(
+                    "session.reload_mcp",
+                    {"session_id": sid, "confirm": body.get("confirm") is True, "always": body.get("always") is True},
+                    profile=profile,
+                )
+                return JSONResponse(res if isinstance(res, dict) else {"ok": True})
+            return JSONResponse({"ok": True, "mode": mode})
+        except Exception as exc:
+            return JSONResponse({"error": str(exc)}, status_code=502)
+
+    app_routes.extend([
+        Route("/api/threads/open", open_thread, methods=["POST"]),
+        Route("/api/bots/open", open_bot, methods=["POST"]),
+        Route("/api/threads/tool-result", tool_result_get, methods=["GET"]),
+        Route("/api/threads/model", thread_model_get, methods=["GET"]),
+        Route("/api/threads/model", thread_model_post, methods=["POST"]),
+        Route("/api/fusion/status", fusion_status, methods=["GET"]),
+        Route("/api/threads/fusion", thread_fusion_post, methods=["POST"]),
+        Route("/api/threads/steer", thread_steer, methods=["POST"]),
+        Route("/api/threads/interrupt", thread_interrupt, methods=["POST"]),
+        Route("/api/prompts/respond", prompts_respond, methods=["POST"]),
+        Route("/api/requests", list_requests, methods=["GET"]),
+        Route("/api/requests/answer", answer_request, methods=["POST"]),
+        Route("/api/threads", delete_thread, methods=["DELETE"]),
+        Route("/api/threads/{thread_id:path}/refresh-runtime", refresh_runtime, methods=["POST"]),
+    ])

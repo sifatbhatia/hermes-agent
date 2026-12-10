@@ -19,16 +19,22 @@ from .agui import register_agui_routes
 from .auth import load_or_create_token, token_matches
 from .cache import SwrCache
 from .push_sse import FrangePushHub
+from .routes_automation import register_automation_routes
 from .routes_browser import register_browser_routes
 from .routes_core import register_core_routes
+from .routes_extras import register_extra_routes
+from .routes_media import register_media_routes
+from .routes_providers import register_provider_routes
 from .routes_rooms import register_room_routes
+from .routes_threads import register_thread_routes
 
 logger = logging.getLogger("tui_gateway.frange")
 
 _CORS_HEADERS = {
     "access-control-allow-origin": "*",
     "access-control-allow-methods": "GET, POST, PUT, DELETE, OPTIONS",
-    "access-control-allow-headers": "Authorization, Content-Type, Accept",
+    "access-control-allow-headers": "Authorization, Content-Type, Accept, If-None-Match, Range",
+    "access-control-expose-headers": "ETag, X-Browser-Seq, Content-Range",
 }
 
 
@@ -54,8 +60,13 @@ def create_frange_app(
 
     routes: list[Route] = []
     register_core_routes(routes, runner=runner, cache=cache, hub=hub, port=port, token=resolved_token)
+    register_media_routes(routes)
+    register_thread_routes(routes, cache=cache, hub=hub)
+    register_provider_routes(routes)
+    register_automation_routes(routes)
     register_room_routes(routes, cache=cache, hub=hub)
     register_browser_routes(routes)
+    register_extra_routes(routes)
     register_agui_routes(routes, cache=cache, hub=hub)
 
     async def frange_events(req: Request) -> StreamingResponse:
@@ -71,7 +82,9 @@ def create_frange_app(
         if request.method == "OPTIONS":
             return Response(status_code=204, headers=_CORS_HEADERS)
         if request.url.path != "/health":
-            if not token_matches(request.headers.get("authorization"), resolved_token):
+            hdr = request.headers.get("authorization")
+            qtok = request.query_params.get("token")
+            if not token_matches(hdr, resolved_token) and not (qtok and token_matches(f"Bearer {qtok}", resolved_token)):
                 return JSONResponse({"error": "unauthorized"}, status_code=401, headers=_CORS_HEADERS)
         resp = await call_next(request)
         for k, v in _CORS_HEADERS.items():
