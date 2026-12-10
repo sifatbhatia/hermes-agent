@@ -19,6 +19,7 @@ from .agui import register_agui_routes
 from .auth import load_or_create_token, token_matches
 from .cache import SwrCache
 from .push_sse import FrangePushHub
+from .routes_browser import register_browser_routes
 from .routes_core import register_core_routes
 from .routes_rooms import register_room_routes
 
@@ -54,6 +55,7 @@ def create_frange_app(
     routes: list[Route] = []
     register_core_routes(routes, runner=runner, cache=cache, hub=hub, port=port, token=resolved_token)
     register_room_routes(routes, cache=cache, hub=hub)
+    register_browser_routes(routes)
     register_agui_routes(routes, cache=cache, hub=hub)
 
     async def frange_events(req: Request) -> StreamingResponse:

@@ -926,22 +926,43 @@ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT
     timeout = _clamp_timeout(timeout_s)
     started = time.time()
 
+    # Live viewport streaming & interactive takeover for Interfrange (safe no-op on error).
+    _live_sid = (task_id or session or "default").strip() or "default"
+    try:
+        from browser.live_view import LIVE_BROWSER
+        LIVE_BROWSER.begin_exec(_live_sid, task_id=task_id, driver_session=driver_session, code=code)
+    except Exception:
+        LIVE_BROWSER = None
+
     def dispatch() -> dict[str, Any]:
         if driver_session is not None:
             return _dispatch_driver_exec(driver_session, code, workspace, timeout, task_id)
         return _dispatch_subprocess_exec(env, cmd, code, timeout, task_id)
 
-    if bot_desktop_browser:
-        from browser.session import run_fenced
-        dispatched = run_fenced({"features": {"local": True}}, dispatch)
-    else:
-        dispatched = dispatch()
+    try:
+        if bot_desktop_browser:
+            from browser.session import run_fenced
+            dispatched = run_fenced({"features": {"local": True}}, dispatch)
+        else:
+            dispatched = dispatch()
+    except Exception:
+        if LIVE_BROWSER is not None:
+            try:
+                LIVE_BROWSER.end_exec(_live_sid, success=False)
+            except Exception:
+                pass
+        raise
     if driver_session is None:
         # Daemon bookkeeping is meaningless for an in-process exec: no harness daemon exists to
         # reload on a backend swap or to hand to the owner-death supervisor.
         _reload_if_republished(env, generation)
         _own_harness_daemon(env)
     if "proc" not in dispatched:
+        if LIVE_BROWSER is not None:
+            try:
+                LIVE_BROWSER.end_exec(_live_sid, success=False)
+            except Exception:
+                pass
         if "error_result" in dispatched:
             return dispatched["error_result"]
         return tool_result(dispatched)
@@ -965,6 +986,17 @@ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT
     if stderr:
         result["stderr"] = stderr
     screenshot = _find_screenshot(proc.stdout, started)
+    if LIVE_BROWSER is not None:
+        try:
+            live_meta = LIVE_BROWSER.end_exec(
+                _live_sid,
+                success=proc.returncode == 0,
+                existing_screenshot_path=screenshot,
+            )
+            if live_meta:
+                result["live_browser"] = live_meta
+        except Exception:
+            pass
     if screenshot:
         result["screenshot_path"] = screenshot
         native = _native_screenshot_result(result, screenshot)
