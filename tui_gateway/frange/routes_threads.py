@@ -45,7 +45,34 @@ _BROWSER_TOOLS = {
 _STEP_COMMENT_RE = re.compile(r"^\s*#\s*(.+?)\s*$")
 _URL_HINT_RE = re.compile(r"https?://[^\s'\"`)\]>]+", re.IGNORECASE)
 _REACT_TOOL = "react_to_message"
-_MACHINERY_KINDS = {"cron_prompt", "async_delegation_complete", "heartbeat", "automation", "system_notice"}
+_MACHINERY_KINDS = frozenset({
+    "process_complete",
+    "async_delegation_complete",
+    "internal_notification",
+    "plugin_card",
+    "cron_prompt",
+    "heartbeat",
+    "automation",
+    "system_notice",
+})
+_SYNTHETIC_USER_PREFIXES = (
+    "[System: Your previous response was truncated",
+    "[System: The previous response was cut off",
+    "[System: Your previous tool call",
+    "[Your active task list was preserved across context compression]",
+    "[IMPORTANT: Background process ",
+)
+_MACHINERY_DETAIL_MAX = 20_000
+_GW_TIMESTAMP_RE = re.compile(
+    r"^\[(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(?:\s+[A-Za-z0-9_/+:-]{2,12})?\]\s*"
+)
+_STEER_WRAPPER_RE = re.compile(
+    r"^\s*\[OUT-OF-BAND USER MESSAGE[^\]]*\]\s*\n?(.*?)(?:\n?\s*\[/OUT-OF-BAND USER MESSAGE\])?\s*$",
+    re.DOTALL,
+)
+_IMAGE_ATTACHED_AT_RE = re.compile(r"^\s*\[Image attached at:\s*(.+?)\]\s*$")
+_USER_IMAGE_SAVED_RE = re.compile(r"^\s*(\[User attached image:\s*[^\]]+\])\s*\(saved at\s+[^)]+\)\s*$")
+_COMPANION_NOTE_RE = re.compile(r"\n*\[Companion app\][^\n]*")
 
 
 def is_browser_tool(name: str | None) -> bool:
@@ -249,9 +276,92 @@ def _normalize_reactions(raw: Any) -> list[dict[str, Any]]:
     return out
 
 
-def _clean_companion_note(text: str) -> str:
-    idx = text.find("\n\n[Companion app]")
-    return text[:idx] if idx >= 0 else text
+def _cap_machinery_detail(text: str) -> str:
+    if len(text) <= _MACHINERY_DETAIL_MAX:
+        return text
+    head = 4_000
+    tail = _MACHINERY_DETAIL_MAX - head
+    return f"{text[:head]}\n…({len(text) - _MACHINERY_DETAIL_MAX} characters cut)…\n{text[-tail:]}"
+
+
+def _first_line_summary(text: str) -> str:
+    line = ""
+    for cand in text.splitlines():
+        if cand.strip():
+            line = cand.strip()
+            break
+    if line.startswith("["):
+        line = line[1:]
+    if line.endswith("]"):
+        line = line[:-1]
+    line = re.sub(r"\s+", " ", line).strip()
+    return f"{line[:97]}…" if len(line) > 100 else line
+
+
+def _machinery_summary(kind: str | None, text: str, display_text: Any) -> str:
+    if isinstance(display_text, str) and display_text.strip():
+        return display_text.strip()
+    first = text.lstrip().split("\n", 1)[0] if text else ""
+    process_notice = kind == "process_complete" or (not kind and first.startswith("[IMPORTANT: Background process"))
+    if process_notice:
+        m_batch = re.match(r"^\[IMPORTANT:\s*(\d+)\s+background processes completed", first, re.I)
+        if m_batch:
+            return f"{m_batch.group(1)} background processes finished"
+        if re.search(r"terminated by", first, re.I):
+            return "Background process terminated"
+        if re.search(r"marked lost|lost because", first, re.I):
+            return "Background process lost"
+        if re.search(r"matched watch pattern", first, re.I):
+            return "Background process watch matched"
+        m_exit = re.search(r"exit code (-?\d+)", first, re.I)
+        if m_exit:
+            return "Background process finished" if m_exit.group(1) == "0" else "Background process failed"
+        if re.search(r"completed normally", first, re.I):
+            return "Background process finished"
+        return "Background process update"
+    if kind == "async_delegation_complete":
+        m_st = re.search(r"^Status:\s*(\w+)", text, re.I | re.M)
+        st = m_st.group(1).lower() if m_st else ""
+        return "Subagent task completed" if (not st or st in ("completed", "success")) else "Subagent task failed"
+    if kind == "plugin_card":
+        return "A plugin posted a card"
+    return _first_line_summary(text) or "Background notice"
+
+
+def _clean_user_message(text: str) -> str:
+    """Clean internal gateway metadata from stored user messages before sending to Interfrange UI.
+
+    Strips `[Companion app]` notes, unwraps mid-turn `[OUT-OF-BAND USER MESSAGE]` steer wrappers,
+    strips gateway `[Day YYYY-MM-DD HH:MM:SS TZ]` timestamp prefixes, and converts raw
+    `[Image attached at: C:\\...\\file.png]` (+ trailing `[screenshot]` / duplicate filename lines)
+    into `[User attached image: file.png]` so all three apps render clean attachment chips.
+    """
+    s = _COMPANION_NOTE_RE.sub("", text or "")
+    m_steer = _STEER_WRAPPER_RE.match(s)
+    if m_steer:
+        s = m_steer.group(1)
+    s = _GW_TIMESTAMP_RE.sub("", s.lstrip(), count=1)
+
+    out_lines: list[str] = []
+    attached_names: set[str] = set()
+    for raw_line in s.splitlines():
+        m_img_at = _IMAGE_ATTACHED_AT_RE.match(raw_line)
+        if m_img_at:
+            raw_path = m_img_at.group(1).strip()
+            fname = Path(raw_path.replace("\\", "/")).name or "image.png"
+            attached_names.add(fname.lower())
+            out_lines.append(f"[User attached image: {fname}]")
+            continue
+        m_saved = _USER_IMAGE_SAVED_RE.match(raw_line)
+        if m_saved:
+            out_lines.append(m_saved.group(1))
+            continue
+        stripped = raw_line.strip()
+        if attached_names and stripped.lower() in ("[screenshot]", "[image]", *attached_names):
+            continue
+        out_lines.append(raw_line)
+
+    return "\n".join(out_lines).strip()
 
 
 def to_agui_messages(rows: list[dict[str, Any]], session_id: str, *, lazy_tools: bool = False) -> list[dict[str, Any]]:
@@ -273,24 +383,29 @@ def to_agui_messages(rows: list[dict[str, Any]], session_id: str, *, lazy_tools:
 
         if disp_kind == "hidden":
             continue
-        if disp_kind in _MACHINERY_KINDS and role == "user":
+        is_machinery = (
+            (disp_kind in _MACHINERY_KINDS)
+            if disp_kind is not None
+            else (role == "user" and any(text.lstrip().startswith(pfx) for pfx in _SYNTHETIC_USER_PREFIXES))
+        )
+        if is_machinery and role == "user":
             out.append({
                 "id": rid,
                 "role": "system",
                 "tone": "machinery",
-                "summary": str(disp_meta.get("display_text") or disp_kind or "Background notice"),
-                "detail": text.strip()[:4000],
+                "summary": _machinery_summary(str(disp_kind) if disp_kind is not None else None, text, disp_meta.get("display_text")),
+                "detail": _cap_machinery_detail(text.strip()),
                 **({"ts": ts} if ts is not None else {}),
             })
             continue
 
         if role == "user":
             last_widget_id = None
-            cleaned = _clean_companion_note(text)
+            cleaned = _clean_user_message(text)
             if cleaned.strip():
                 out.append({"id": rid, "role": "user", "content": cleaned, **({"ts": ts} if ts is not None else {}), **reacted})
         elif role == "assistant":
-            reasoning = row.get("reasoning")
+            reasoning = row.get("reasoning") if isinstance(row.get("reasoning"), str) and row["reasoning"].strip() else row.get("reasoning_content")
             if isinstance(reasoning, str) and reasoning.strip():
                 out.append({"id": f"{rid}-r", "role": "reasoning", "content": reasoning, **({"ts": ts} if ts is not None else {})})
             if text.strip():
@@ -397,7 +512,7 @@ async def ensure_thread_record(thread_id: str) -> dict[str, Any]:
     # If thread_id itself is already a stored Hermes session id, bind it directly.
     if thread_id.startswith(("local-", "tg-", "dc-", "api-")):
         return reg.put({"threadId": thread_id, "sessionId": thread_id, "createdAt": int(time.time() * 1000)})
-    created = await dispatch_rpc("session.create", {"follow_profile_config": True})
+    created = await dispatch_rpc("session.create", {"source": "gui", "follow_profile_config": True})
     sid = str((created or {}).get("session_id") or thread_id)
     learn_fences(sid, created)
     return reg.put({"threadId": thread_id, "sessionId": sid, "createdAt": int(time.time() * 1000)})
@@ -411,9 +526,11 @@ async def _adopt_resumed(
     status_only: bool = False,
     lazy_tools: bool = False,
 ) -> dict[str, Any]:
+    from .state import enable_live_reasoning_if_unset
     sid = str(resumed.get("session_id") or thread_id)
     learn_fences(sid, resumed)
     mark_subscribed(sid, profile=profile)
+    enable_live_reasoning_if_unset(sid, profile=profile)
     reg = get_registry()
     existing = reg.get(thread_id) or reg.by_session(sid) or {}
     rec = {
@@ -493,7 +610,7 @@ def register_thread_routes(app_routes: list, *, cache: SwrCache, hub: FrangePush
                     return JSONResponse({"threadId": "", "sessionId": "", "messages": [], "running": False, "info": {}})
                 created = await dispatch_rpc(
                     "session.create",
-                    {"title": "Bot Chat", "hidden": True, "follow_profile_config": True},
+                    {"title": "Bot Chat", "source": "gui", "hidden": True, "follow_profile_config": True},
                     profile=bot_profile,
                 )
                 resumed = await dispatch_rpc(

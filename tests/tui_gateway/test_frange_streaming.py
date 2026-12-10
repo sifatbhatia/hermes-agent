@@ -179,3 +179,100 @@ def test_push_hub_accepts_dict_jsonrpc_global_events() -> None:
     hub.on_invalidate(invalidated.append)
     hub._handle_frame({"jsonrpc": "2.0", "method": "event", "params": {"type": "sessions.changed", "session_id": "", "payload": {}}})
     assert invalidated == ["sessions"]
+
+
+def test_translator_emits_interim_assistant_commentary_between_tools() -> None:
+    tr = AguiTurnTranslator("sess-int", "adm-int", base_id="i1")
+    out: list[dict] = []
+    for f in [
+        _rpc_event("tool.start", "sess-int", {"tool_id": "t1", "name": "read_file", "args": {"path": "a.md"}}, admission_id="adm-int"),
+        _rpc_event("tool.complete", "sess-int", {"tool_id": "t1", "name": "read_file", "summary": "ok"}, admission_id="adm-int"),
+        _rpc_event("message.interim", "sess-int", {"text": "yes, he already has the repo.", "already_streamed": False}, admission_id="adm-int"),
+        _rpc_event("tool.start", "sess-int", {"tool_id": "t2", "name": "patch", "args": {}}, admission_id="adm-int"),
+        _rpc_event("tool.complete", "sess-int", {"tool_id": "t2", "name": "patch", "summary": "patched"}, admission_id="adm-int"),
+        _rpc_event("message.delta", "sess-int", {"text": "fixed and pushed."}, admission_id="adm-int"),
+        _rpc_event("message.complete", "sess-int", {}, admission_id="adm-int"),
+    ]:
+        evs, _, _ = tr.handle_frame(f)
+        out.extend(evs)
+
+    starts = [e["messageId"] for e in out if e["type"] == "TEXT_MESSAGE_START"]
+    deltas = [e["delta"] for e in out if e["type"] == "TEXT_MESSAGE_CONTENT"]
+    assert len(starts) == 2
+    assert starts[0] != starts[1]
+    assert "yes, he already has the repo." in deltas
+    assert "fixed and pushed." in deltas
+
+
+def test_history_cleans_timestamps_raw_image_paths_steers_machinery_and_preserves_reasoning() -> None:
+    from tui_gateway.frange.routes_threads import to_agui_messages
+
+    raw_user = (
+        "[Thu 2026-12-10 12:37:01 PST] such a good touch\n\n"
+        "[Image attached at: C:\\Users\\sifat\\AppData\\Local\\hermes\\cache\\documents\\native-inputs\\abc\\upload_qhgfwb_y.png]\n"
+        "[screenshot]\n"
+        "upload_qhgfwb_y.png\n\n"
+        "[Companion app] You are chatting inside Interfrange."
+    )
+    steer_user = (
+        "[OUT-OF-BAND USER MESSAGE — a direct message from the user]\n"
+        "make sure not to install npm\n"
+        "[/OUT-OF-BAND USER MESSAGE]"
+    )
+    rows = [
+        {"row_id": 1, "role": "user", "text": raw_user, "timestamp": 100.0},
+        {"row_id": 2, "role": "user", "text": steer_user, "display_kind": "steer", "timestamp": 101.0},
+        {"row_id": 3, "role": "user", "text": "[IMPORTANT: Background process proc_1 completed normally (exit code 0)]\noutput...", "display_kind": "process_complete", "timestamp": 102.0},
+        {"row_id": 4, "role": "assistant", "reasoning_content": "Thinking deeply about this", "text": "Done!", "timestamp": 103.0},
+    ]
+    msgs = to_agui_messages(rows, "sess-clean")
+    assert msgs[0]["role"] == "user"
+    assert msgs[0]["content"] == "such a good touch\n\n[User attached image: upload_qhgfwb_y.png]"
+    assert msgs[1]["role"] == "user"
+    assert msgs[1]["content"] == "make sure not to install npm"
+    assert msgs[2]["role"] == "system"
+    assert msgs[2]["tone"] == "machinery"
+    assert msgs[2]["summary"] == "Background process finished"
+    assert msgs[3]["role"] == "reasoning"
+    assert msgs[3]["content"] == "Thinking deeply about this"
+    assert msgs[4]["role"] == "assistant"
+    assert msgs[4]["content"] == "Done!"
+
+
+def test_room_shaping_and_event_projection_matches_client_contract() -> None:
+    from tui_gateway.frange.routes_rooms import project_presence, project_room_events, shape_room
+
+    room = {
+        "room_id": "room-1",
+        "name": "Friends",
+        "authority_gateway_id": "gw-1",
+        "authority_epoch": 2,
+        "revision": 3,
+        "created_at": 1000,
+        "updated_at": 1010,
+        "latest_seq": 2,
+        "members": [{"member_id": "chloe", "profile": "chloe", "handle": "chloe", "display_name": "Chloe"}],
+    }
+    driver = {"working": True, "blocked": False, "counts": {"running": 1}, "member_activity": [{"member_id": "chloe", "status": "running", "tool": "web_search"}]}
+    shaped = shape_room(room, driver)
+    assert shaped["roomId"] == "room-1"
+    assert shaped["state"] == "running"
+    assert shaped["members"][0]["displayName"] == "Chloe"
+
+    events = [
+        {"room_id": "room-1", "seq": 1, "event_id": "e1", "kind": "message.user", "created_at": 1001, "payload": {"thread_id": "room-1", "text": "hey all", "attachments": [{"attachment_id": "att1", "name": "pic.png", "mime": "image/png", "size": 42}]}},
+        {"room_id": "room-1", "seq": 2, "event_id": "e2", "kind": "message.member", "created_at": 1002, "actor": {"kind": "member", "id": "chloe"}, "payload": {"member_id": "chloe", "thread_id": "room-1", "text": "heyyy", "round_index": 0}},
+        {"room_id": "room-1", "seq": 3, "event_id": "e3", "kind": "turn.tools", "created_at": 1003, "payload": {"message_event_id": "e2", "tools": [{"name": "web_search", "status": "ok", "duration_s": 0.4}]}},
+    ]
+    rows = project_room_events(events, room)
+    assert len(rows) == 2
+    assert rows[0]["role"] == "user"
+    assert rows[0]["attachments"][0]["mediaUrl"].startswith("frange-media:rm_")
+    assert rows[1]["role"] == "assistant"
+    assert rows[1]["speaker"]["displayName"] == "Chloe"
+    assert rows[1]["toolRecords"] == [{"name": "web_search", "status": "ok", "duration_s": 0.4}]
+
+    presence = project_presence(driver, room)
+    assert len(presence) == 1
+    assert "Chloe" in presence[0]["label"]
+

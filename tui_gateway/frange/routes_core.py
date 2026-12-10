@@ -249,16 +249,26 @@ def register_core_routes(app_routes: list, *, runner: Any, cache: SwrCache, hub:
         async def _load() -> dict[str, Any]:
             r = await dispatch_rpc("profiles.list", {})
             presence = collect_bot_presence(runner)
+            root_cfg = _read_yaml(_hermes_root() / "config.yaml")
+            root_model = str((root_cfg.get("model") or {}).get("default") or "") if isinstance(root_cfg.get("model"), dict) else ""
             bots = []
             for p in (r or {}).get("profiles") or []:
                 meta = (p.get("ui_meta") or {}).get("hermes-bots") or {}
                 name = str(p.get("name") or "")
                 canon = p.get("canonical_session") or {}
+                model_val = p.get("model") or None
+                if not model_val and name:
+                    try:
+                        pcfg = _read_yaml(_profile_home(name) / "config.yaml")
+                        pm = pcfg.get("model") if isinstance(pcfg.get("model"), dict) else {}
+                        model_val = str(pm.get("default") or "").strip() or root_model or None
+                    except Exception:
+                        model_val = root_model or None
                 bots.append({
                     "name": name,
                     "title": str(meta.get("title") or p.get("display_name") or name),
                     "description": p.get("description"),
-                    "model": p.get("model") or None,
+                    "model": model_val,
                     "isDefault": bool(p.get("is_default")),
                     "canonicalId": canon.get("id"),
                     "preview": canon.get("preview"),
@@ -373,29 +383,49 @@ def register_core_routes(app_routes: list, *, runner: Any, cache: SwrCache, hub:
         except Exception as exc:
             return JSONResponse({"error": str(exc)}, status_code=500)
 
-    async def mcp_servers(_req: Request) -> JSONResponse:
-        cfg = _read_yaml(_hermes_root() / "config.yaml")
+    async def mcp_servers(req: Request) -> JSONResponse:
+        prof = (req.query_params.get("profile") or "").strip()
+        profile = None if (not prof or prof == "default") else prof
+        try:
+            home = _profile_home(profile or "default")
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        rpc_params = {"profile": profile} if profile else {}
+        status_res, list_res = await asyncio.gather(
+            dispatch_rpc("mcp.servers.status", rpc_params, profile=profile),
+            dispatch_rpc("mcp.servers.list", rpc_params, profile=profile),
+            return_exceptions=True,
+        )
+        merged: dict[str, dict[str, Any]] = {}
+        if isinstance(list_res, dict) and isinstance(list_res.get("servers"), list):
+            for s in list_res["servers"]:
+                if isinstance(s, dict) and s.get("name"):
+                    merged[str(s["name"])] = dict(s)
+        if isinstance(status_res, dict) and isinstance(status_res.get("servers"), list):
+            for s in status_res["servers"]:
+                if isinstance(s, dict) and s.get("name"):
+                    cur = merged.setdefault(str(s["name"]), {})
+                    cur.update(s)
+        cfg = _read_yaml(home / "config.yaml")
         raw = cfg.get("mcp_servers")
-        servers = []
         if isinstance(raw, dict):
             for name, entry in raw.items():
                 e = entry if isinstance(entry, dict) else {}
-                transport = "http" if e.get("url") else "stdio"
-                servers.append({
-                    "name": str(name),
-                    "enabled": e.get("enabled") is not False,
-                    "transport": transport,
-                    "command": str(e.get("command") or ""),
-                    "url": str(e.get("url") or ""),
-                })
-        return JSONResponse({"servers": servers})
+                cur = merged.setdefault(str(name), {"name": str(name)})
+                cur.setdefault("enabled", e.get("enabled") is not False)
+                cur.setdefault("transport", "http" if e.get("url") else "stdio")
+                cur.setdefault("command", str(e.get("command") or ""))
+                cur.setdefault("url", str(e.get("url") or ""))
+        return JSONResponse({"servers": list(merged.values())})
 
     async def mcp_toggle(req: Request) -> JSONResponse:
         try:
             body = await req.json()
             name = str(body.get("name") or "").strip()
             enabled = bool(body.get("enabled"))
-            cfg_path = _hermes_root() / "config.yaml"
+            prof = str(body.get("profile") or "").strip()
+            home = _profile_home(prof or "default")
+            cfg_path = home / "config.yaml"
             cfg = _read_yaml(cfg_path)
             raw = cfg.get("mcp_servers")
             if not isinstance(raw, dict) or name not in raw or not isinstance(raw[name], dict):
@@ -410,8 +440,13 @@ def register_core_routes(app_routes: list, *, runner: Any, cache: SwrCache, hub:
         try:
             body = await req.json()
             name = str(body.get("name") or "").strip()
+            prof = str(body.get("profile") or "").strip()
+            profile = None if (not prof or prof == "default") else prof
             t0 = time.perf_counter()
-            r = await dispatch_rpc("mcp.test", {"name": name})
+            params: dict[str, Any] = {"name": name}
+            if profile:
+                params["profile"] = profile
+            r = await dispatch_rpc("mcp.servers.test", params, profile=profile)
             return JSONResponse({"ok": True, "name": name, "latencyMs": int((time.perf_counter() - t0) * 1000), "result": r})
         except Exception as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=200)
@@ -438,19 +473,26 @@ def register_core_routes(app_routes: list, *, runner: Any, cache: SwrCache, hub:
             method = str(body.get("method") or "")
             if not re.match(r"^[a-z][a-z0-9_.]*$", method):
                 return JSONResponse({"error": "invalid method"}, status_code=400)
-            params = body.get("params") if isinstance(body.get("params"), dict) else {}
-            result = await dispatch_rpc(method, params)
+            params = dict(body.get("params")) if isinstance(body.get("params"), dict) else {}
+            thread_id = str(body.get("threadId") or "").strip()
+            profile: str | None = params.get("profile") if isinstance(params.get("profile"), str) and params["profile"].strip() else None
+            if thread_id:
+                rec = get_registry().get(thread_id) or get_registry().by_session(thread_id)
+                if rec:
+                    params.setdefault("session_id", rec["sessionId"])
+                    if not profile and rec.get("profile"):
+                        profile = str(rec["profile"])
+                else:
+                    params.setdefault("session_id", thread_id)
+            if profile == "default":
+                profile = None
+            result = await dispatch_rpc(method, params, profile=profile)
             return JSONResponse({"result": result})
         except Exception as exc:
             return JSONResponse({"error": str(exc)}, status_code=502)
 
     async def threads_list(_req: Request) -> JSONResponse:
-        presence = collect_bot_presence(runner)
         rows = [{**r, "profileConnected": True} for r in get_registry().list()]
-        seen_profiles = {r.get("profile") for r in rows if r.get("profile")}
-        for name, st in presence.items():
-            if name not in seen_profiles:
-                rows.append({"threadId": f"profile:{name}", "sessionId": f"profile:{name}", "profile": name, "profileConnected": True, "presence": st})
         return JSONResponse({"threads": rows})
 
     app_routes.extend([

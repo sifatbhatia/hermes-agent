@@ -47,13 +47,17 @@ from .state import (
 )
 from .widgets import extract_widget_id, split_cards_and_text
 
-_SURFACE_NOTE_VERSION = 3
+_SURFACE_NOTE_VERSION = 4
 _SURFACE_NOTE = (
     "[Companion app] You are chatting inside Interfrange (native desktop/mobile client). "
     "Inline media: put `MEDIA:<abs-path>` on its own standalone line (never inside backticks). "
     "Interactive cards: use `widget` tool + `::widget{id=\"...\"}` or fenced ```ui-spec JSON blocks. "
     "Browser: start `browser_exec` code with a concise `# <step>` comment (max 60 chars); built-in "
     "`see()`, `click_mark()`, `watch_clip()`, `scroll_feed()`, and `media_watch` tool are available."
+)
+_BOT_DM_NOTE = (
+    " This is a private 1:1 direct message with Sifat (NOT a group chat/room with other bots — "
+    "reply directly to Sifat; do not assume other group members are present)."
 )
 _IMAGE_EXTS = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp"}
 _REACT_TOOL = "react_to_message"
@@ -308,6 +312,28 @@ class AguiTurnTranslator:
                 self._advance_segment()
                 self._close_reasoning(out)
                 self._feed_text(out, delta)
+            return out, False, None
+
+        if ev == "message.interim":
+            # Interim assistant commentary emitted alongside tool calls (e.g., Codex Responses API
+            # or non-streamed progress notes). Seal it as its own assistant bubble so Interfrange
+            # shows the same mid-turn replies Telegram does.
+            text = payload.get("text")
+            already_streamed = payload.get("already_streamed") is True
+            if isinstance(text, str) and text.strip():
+                if not already_streamed:
+                    self._advance_segment()
+                    self._close_reasoning(out)
+                    self._feed_text(out, text)
+                self._flush_text(out)
+                self._close_text(out)
+                self.seg += 1
+                self.msg_id = f"{self.base_id}-m{self.seg}"
+            elif already_streamed and self.text_open:
+                self._flush_text(out)
+                self._close_text(out)
+                self.seg += 1
+                self.msg_id = f"{self.base_id}-m{self.seg}"
             return out, False, None
 
         if ev == "message.reaction":
@@ -704,7 +730,8 @@ def register_agui_routes(app_routes: list, *, cache: SwrCache, hub: FrangePushHu
                 or (isinstance(rec.get("toldAt"), (int, float)) and now_ms - rec["toldAt"] > 12 * 3600 * 1000)
             )
             if stale_note:
-                prompt_text = f"{prompt_text}\n\n{_SURFACE_NOTE}"
+                note = f"{_SURFACE_NOTE}{_BOT_DM_NOTE}" if (profile and profile != "default") else _SURFACE_NOTE
+                prompt_text = f"{prompt_text}\n\n{note}"
                 rec["told"] = True
                 rec["toldVersion"] = _SURFACE_NOTE_VERSION
                 rec["toldAt"] = now_ms

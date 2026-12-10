@@ -344,6 +344,33 @@ def _is_fanout_attached(session_id: str, profile: str | None) -> bool:
     return bool(fanout is not None and fanout.contains(transport))
 
 
+def enable_live_reasoning_if_unset(session_id: str, *, profile: str | None = None) -> None:
+    """Ensure ``live.show_reasoning`` is enabled for Interfrange-driven sessions (including Telegram and
+    legacy CLI-source bot chats) whenever ``display.show_reasoning`` is on in config."""
+    conn, _ = ensure_authority_connection()
+    if conn is None or not session_id:
+        return
+    target = conn
+    if profile and profile != "default":
+        try:
+            routed = conn._sibling_for(profile)
+            if routed is not None:
+                target = routed
+        except Exception:
+            return
+    live = getattr(getattr(target, "authority", None), "sessions", {}).get(session_id)
+    if live is None or getattr(live, "show_reasoning", None) is not None:
+        return
+    try:
+        from hermes_cli.config import load_config
+        cfg = load_config() or {}
+        disp = cfg.get("display") if isinstance(cfg.get("display"), dict) else {}
+        if disp.get("show_reasoning", True) is not False:
+            live.show_reasoning = True
+    except Exception:
+        live.show_reasoning = True
+
+
 async def ensure_subscribed(session_id: str, *, profile: str | None = None, force: bool = False) -> None:
     """Guarantee ``AuthorityConnection`` holds an active fanout subscription for ``session_id``."""
     key = (profile or "default", session_id)
@@ -351,6 +378,7 @@ async def ensure_subscribed(session_id: str, *, profile: str | None = None, forc
         with _SUBSCRIBED_LOCK:
             cached = key in _SUBSCRIBED
         if cached and _is_fanout_attached(session_id, profile):
+            enable_live_reasoning_if_unset(session_id, profile=profile)
             return
     resumed = await dispatch_rpc(
         "session.resume",
@@ -360,6 +388,7 @@ async def ensure_subscribed(session_id: str, *, profile: str | None = None, forc
     if isinstance(resumed, dict):
         learn_fences(session_id, resumed)
     mark_subscribed(session_id, profile=profile)
+    enable_live_reasoning_if_unset(session_id, profile=profile)
 
 
 def ensure_authority_connection() -> tuple[Any, FrangeEventTransport]:
