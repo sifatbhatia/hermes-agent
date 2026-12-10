@@ -133,6 +133,21 @@ class CamoufoxDriverView(BrowserDriver):
             self._select()
             return self._engine.screenshot(fmt=fmt, full_page=full_page, timeout=timeout)
 
+    def capture_frame(self, *, quality: int = 60, timeout: Optional[float] = None,
+                      skip_if_busy: bool = False) -> Optional[tuple[bytes, dict]]:
+        """This view's tab as a JPEG plus page metadata, in one engine operation (the live view).
+        ``skip_if_busy`` returns None rather than wait on a sibling session or queued agent work."""
+        lock = self._engine._session_lock
+        if not lock.acquire(blocking=not skip_if_busy):
+            return None
+        try:
+            if self._current is None:
+                return None
+            return self._engine.capture_frame(quality=quality, timeout=timeout,
+                                              skip_if_busy=skip_if_busy, target_id=self._current)
+        finally:
+            lock.release()
+
     def get_cookies(self, *, timeout: Optional[float] = None) -> list[dict]:
         return self._engine.get_cookies(timeout=timeout)
 

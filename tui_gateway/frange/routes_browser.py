@@ -12,6 +12,13 @@ from starlette.routing import Route
 from browser.live_view import LIVE_BROWSER
 
 
+def _int_param(raw: str | None) -> int | None:
+    try:
+        return int(raw) if raw not in (None, "") else None
+    except ValueError:
+        return None
+
+
 def register_browser_routes(routes: list[Route]) -> None:
     async def list_live(req: Request) -> JSONResponse:
         sessions = await asyncio.to_thread(LIVE_BROWSER.list_sessions)
@@ -26,14 +33,27 @@ def register_browser_routes(routes: list[Route]) -> None:
 
     async def get_frame(req: Request) -> Response:
         session_id = req.path_params["session_id"]
-        refresh = req.query_params.get("refresh") in ("1", "true", "yes")
-        frame = await asyncio.to_thread(LIVE_BROWSER.get_frame, session_id, refresh=refresh)
+        q = req.query_params
+        refresh = q.get("refresh") in ("1", "true", "yes")
+        # Long-poll: ?after=<seq>&wait=<ms> holds the request until a newer frame exists, so a
+        # viewer gets each frame as it is captured instead of polling on a timer.
+        after = _int_param(q.get("after"))
+        wait_ms = _int_param(q.get("wait")) or 0
+        frame = await asyncio.to_thread(
+            LIVE_BROWSER.get_frame, session_id, refresh=refresh, after=after, wait=max(0, wait_ms) / 1000.0)
         if frame is None:
             return Response(status_code=204)
         data, mime, seq = frame
         etag = f'"bf-{seq}"'
-        if not refresh and req.headers.get("if-none-match") == etag:
-            return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "no-cache"})
+        unchanged = (after is not None and seq <= after) or req.headers.get("if-none-match") == etag
+        if unchanged:
+            return Response(status_code=304, headers={
+                "ETag": etag, "Cache-Control": "no-cache", "X-Browser-Seq": str(seq)})
+        # ?w=<px> serves a downscaled copy for small viewers (phone cards); clicks use normalized
+        # coordinates, so the scale never affects takeover accuracy.
+        max_width = _int_param(q.get("w"))
+        if max_width and max_width > 0:
+            data, mime = await asyncio.to_thread(LIVE_BROWSER.scale_frame, data, mime, seq, max_width)
         return Response(
             content=data,
             media_type=mime,

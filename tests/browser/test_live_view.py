@@ -101,6 +101,189 @@ def test_live_browser_lifecycle_and_takeover(tmp_path: Path, monkeypatch) -> Non
     assert ("reload",) in drv.actions
 
 
+class _CoalescedDriver(_FakeDriver):
+    """A driver with the one-operation ``capture_frame`` call (as CamoufoxDriver has)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.captures: list[dict[str, Any]] = []
+        self.busy = False
+        self.pixels = "page-1"
+
+    def capture_frame(self, *, quality: int = 60, timeout: float | None = None, skip_if_busy: bool = False):
+        self.captures.append({"quality": quality, "skip_if_busy": skip_if_busy})
+        if skip_if_busy and self.busy:
+            return None
+        return self.pixels.encode("utf-8"), {"url": self.url, "title": self.title, "w": 1920, "h": 946}
+
+
+def _manager(monkeypatch, tmp_path: Path, drv: Any) -> LiveBrowserManager:
+    mgr = LiveBrowserManager()
+    monkeypatch.setattr(mgr, "_get_driver", lambda _state: drv)
+    monkeypatch.setattr("hermes_constants.get_hermes_home", lambda: tmp_path)
+    return mgr
+
+
+def test_capture_is_one_driver_operation_and_unchanged_pages_keep_their_sequence(tmp_path: Path, monkeypatch) -> None:
+    from browser import live_view
+
+    drv = _CoalescedDriver()
+    mgr = _manager(monkeypatch, tmp_path, drv)
+    mgr.begin_exec("s", task_id="s", code="# Reading")
+    mgr.end_exec("s", success=True)
+
+    assert drv.shot_count == 0, "the coalesced call replaces screenshot() + evaluate()"
+    assert drv.captures[-1]["quality"] == live_view._FINAL_JPEG_QUALITY, "the persisted snapshot stays crisp"
+    seq = mgr.get_status("s")["seq"]
+    assert (mgr.get_status("s")["width"], mgr.get_status("s")["height"]) == (1920, 946)
+
+    monkeypatch.setattr(live_view, "_MIN_REFRESH_GAP_S", 0.0)
+    assert mgr.get_frame("s", refresh=True)[2] == seq, "an identical frame does not bump the sequence"
+    assert drv.captures[-1]["quality"] == live_view._live_quality()
+    drv.pixels = "page-2"
+    assert mgr.get_frame("s", refresh=True)[2] == seq + 1
+
+
+def test_takeover_input_captures_once_and_the_following_poll_reuses_it(tmp_path: Path, monkeypatch) -> None:
+    drv = _CoalescedDriver()
+    mgr = _manager(monkeypatch, tmp_path, drv)
+    mgr.begin_exec("s", task_id="s", code="# Reading")
+    mgr.end_exec("s", success=True)
+    before = len(drv.captures)
+
+    drv.pixels = "after-click"
+    mgr.dispatch_input("s", {"type": "click", "nx": 0.5, "ny": 0.5})
+    data, _mime, _seq = mgr.get_frame("s")
+    assert data == b"after-click"
+    assert len(drv.captures) == before + 1, "one screenshot per click, not one per request"
+
+
+def test_sampler_is_idle_without_a_viewer_and_never_queues_behind_the_agent(tmp_path: Path, monkeypatch) -> None:
+    import time as _time
+    from browser import live_view
+
+    monkeypatch.setattr(live_view, "_SAMPLE_INTERVAL_S", 0.02)
+    monkeypatch.setattr(live_view, "_SAMPLE_START_DELAY_S", 0.0)
+    drv = _CoalescedDriver()
+    mgr = _manager(monkeypatch, tmp_path, drv)
+    mgr.begin_exec("s", task_id="s", code="# Working")
+    _time.sleep(0.15)
+    assert drv.captures == [], "nobody is watching: the agent's browser is left alone"
+
+    mgr.get_frame("s")  # a viewer arrives
+    drv.captures.clear()
+    drv.busy = True
+    _time.sleep(0.15)
+    mgr.end_exec("s", success=True)
+    sampled = drv.captures[:-1]  # the last one is end_exec's final frame
+    assert sampled and all(c["skip_if_busy"] for c in sampled)
+
+
+def test_frame_falls_back_to_the_persisted_snapshot_after_a_restart(tmp_path: Path, monkeypatch) -> None:
+    shots = tmp_path / "cache" / "screenshots"
+    shots.mkdir(parents=True)
+    (shots / "browser_live_sess-old_1000.jpg").write_bytes(b"older")
+    (shots / "browser_live_sess-old_2000.jpg").write_bytes(b"newer")
+    (shots / "browser_live_other_3000.jpg").write_bytes(b"other-session")
+    mgr = _manager(monkeypatch, tmp_path, None)  # a fresh process: no in-memory sessions
+
+    assert mgr.get_frame("sess-old") == (b"newer", "image/jpeg", 0)
+    assert mgr.get_frame("latest") == (b"other-session", "image/jpeg", 0)
+    assert mgr.get_frame("never-existed") is None
+
+
+def test_long_poll_returns_as_soon_as_a_newer_frame_is_captured(tmp_path: Path, monkeypatch) -> None:
+    import threading
+    import time as _time
+
+    drv = _CoalescedDriver()
+    mgr = _manager(monkeypatch, tmp_path, drv)
+    mgr.begin_exec("s", task_id="s", code="# Reading")
+    mgr.end_exec("s", success=True)
+    seq = mgr.get_status("s")["seq"]
+
+    started = _time.perf_counter()
+    assert mgr.get_frame("s", after=seq, wait=0.05)[2] == seq  # nothing new: times out
+    assert _time.perf_counter() - started >= 0.04
+
+    def change() -> None:
+        _time.sleep(0.05)
+        drv.pixels = "changed"
+        mgr.capture_now("s")
+
+    threading.Thread(target=change, daemon=True).start()
+    started = _time.perf_counter()
+    data, _mime, new_seq = mgr.get_frame("s", after=seq, wait=3.0)
+    assert (data, new_seq) == (b"changed", seq + 1)
+    assert _time.perf_counter() - started < 1.5
+
+
+def test_camoufox_driver_withdraws_operations_whose_caller_timed_out(monkeypatch) -> None:
+    import threading
+
+    import pytest
+
+    from browser.driver import DriverError
+    from browser.session_camoufox import CamoufoxDriver
+
+    monkeypatch.setattr(CamoufoxDriver, "_boot", lambda self: None)
+    monkeypatch.setattr(CamoufoxDriver, "_teardown", lambda self: None)
+    drv = CamoufoxDriver(headless=True, os_pin="windows")
+    drv.start()
+    try:
+        release, entered, ran = threading.Event(), threading.Event(), []
+        blocker = threading.Thread(
+            target=lambda: drv._invoke(lambda: (entered.set(), release.wait(5)), 10.0), daemon=True)
+        blocker.start()
+        assert entered.wait(2)
+        assert drv.is_busy()
+        assert drv.capture_frame(skip_if_busy=True) is None, "a sampler declines instead of queueing"
+        with pytest.raises(DriverError, match="timed out"):
+            drv._invoke(lambda: ran.append("abandoned"), 0.05)
+        release.set()
+        blocker.join(2)
+        assert drv._invoke(lambda: "next", 2.0) == "next"
+        assert ran == [], "the abandoned operation never runs ahead of the agent's next one"
+        assert not drv.is_busy()
+    finally:
+        drv.stop()
+
+
+def test_frange_browser_routes_long_poll_and_downscale(tmp_path: Path, monkeypatch) -> None:
+    import io
+
+    from PIL import Image
+
+    from browser import live_view
+
+    buf = io.BytesIO()
+    Image.new("RGB", (1920, 946), (18, 17, 16)).save(buf, "JPEG", quality=80)
+    drv = _CoalescedDriver()
+    drv.capture_frame = lambda **_kw: (buf.getvalue(), {"url": drv.url, "title": drv.title, "w": 1920, "h": 946})  # type: ignore[method-assign]
+    monkeypatch.setattr(live_view.LIVE_BROWSER, "_get_driver", lambda _state: drv)
+    monkeypatch.setattr("hermes_constants.get_hermes_home", lambda: tmp_path)
+    live_view.LIVE_BROWSER.begin_exec("sess-lp", task_id="sess-lp", code="# Checking page")
+    live_view.LIVE_BROWSER.end_exec("sess-lp", success=True)
+
+    app, _hub = create_frange_app(runner=None, token="test-tok", port=8788)
+    client = TestClient(app)
+    headers = {"Authorization": "Bearer test-tok"}
+
+    full = client.get("/api/browser/live/sess-lp/frame", headers=headers)
+    seq = int(full.headers["x-browser-seq"])
+    assert Image.open(io.BytesIO(full.content)).width == 1920
+
+    assert client.get(f"/api/browser/live/sess-lp/frame?after={seq}&wait=20", headers=headers).status_code == 304
+    assert client.get(f"/api/browser/live/sess-lp/frame?after={seq - 1}", headers=headers).status_code == 200
+
+    small = client.get("/api/browser/live/sess-lp/frame?w=900", headers=headers)
+    assert small.status_code == 200
+    assert Image.open(io.BytesIO(small.content)).size == (960, 473)
+    assert len(small.content) < len(full.content)
+
+    assert client.get("/api/browser/live/sess-lp/frame").status_code == 401
+
+
 def test_frange_browser_routes_status_frame_etag_and_input(tmp_path: Path, monkeypatch) -> None:
     from browser import live_view
 

@@ -48,6 +48,9 @@ _VALID_DIALOG_POLICIES = frozenset(
     {_DIALOG_POLICY_MUST_RESPOND, _DIALOG_POLICY_AUTO_DISMISS, _DIALOG_POLICY_AUTO_ACCEPT})
 _DEFAULT_DIALOG_TIMEOUT_S = 300.0
 
+_FRAME_META_JS = ("({url: location.href || '', title: document.title || '', "
+                  "w: window.innerWidth || 1280, h: window.innerHeight || 800})")
+
 
 def camoufox_available() -> bool:
     """Cheap availability probe: the package imports. The browser binary is fetched lazily on
@@ -91,6 +94,9 @@ class CamoufoxDriver(BrowserDriver):
         self._ready = threading.Event()
         self._boot_error: Optional[BaseException] = None
         self._stop_requested = False
+        # True while the driver thread is inside an operation. Written only by that thread; read
+        # cross-thread by ``is_busy`` as a GIL-atomic, at-worst-momentarily-stale flag.
+        self._in_flight = False
         # ── Dialog state: the handler writes it on the driver thread, foreign threads answer through
         # it. EVERYTHING under the lock is plain Python — a responder never touches a playwright object,
         # so the answer path works even while the driver thread is parked inside a dialog-blocked call.
@@ -161,6 +167,10 @@ class CamoufoxDriver(BrowserDriver):
         try:
             return fut.result(timeout=self._timeout(timeout))
         except concurrent.futures.TimeoutError as exc:
+            # Still queued behind a long operation: withdraw it, so the caller's abandoned work
+            # (live-view samples above all) never runs later and delays the agent's next action.
+            # A no-op once the driver thread has started it.
+            fut.cancel()
             raise DriverError(f"camoufox operation timed out after {self._timeout(timeout):g}s") from exc
         except DriverError:
             raise
@@ -185,10 +195,15 @@ class CamoufoxDriver(BrowserDriver):
             if item is None:
                 break
             op, fut = item
+            if not fut.set_running_or_notify_cancel():
+                continue  # its caller timed out while it was still queued (see _invoke)
+            self._in_flight = True
             try:
                 fut.set_result(op())
             except BaseException as exc:  # health: allow BLE001 -- deliberate boundary: every operation failure crosses the queue as the future's exception
                 fut.set_exception(exc)
+            finally:
+                self._in_flight = False
         self._teardown()
 
     def _boot(self) -> None:
@@ -580,6 +595,34 @@ class CamoufoxDriver(BrowserDriver):
     def screenshot(self, *, fmt: str = "png", full_page: bool = False,
                    timeout: Optional[float] = None) -> bytes:
         return self._invoke(lambda: self._require_page().screenshot(type=fmt, full_page=full_page), timeout)
+
+    def is_busy(self) -> bool:
+        """An operation is running or queued. Cheap probe BYPASSING the command queue (like
+        ``current_target_id``), so an opportunistic caller can decline to queue behind the agent."""
+        return self._in_flight or not self._queue.empty()
+
+    def capture_frame(self, *, quality: int = 60, timeout: Optional[float] = None,
+                      skip_if_busy: bool = False,
+                      target_id: Optional[str] = None) -> Optional[tuple[bytes, dict]]:
+        """A viewport JPEG plus page metadata (``url``, ``title``, ``w``, ``h``) in ONE queued
+        operation, for the live view. ``skip_if_busy`` returns None instead of queueing when the
+        driver has work, so a periodic sampler only ever uses idle time and never delays the agent.
+        ``target_id`` (a session view's tab) is selected inside the same operation."""
+        if skip_if_busy and self.is_busy():
+            return None
+
+        def op() -> tuple[bytes, dict]:
+            if target_id is not None:
+                self._select_target(target_id)
+            page = self._require_page()
+            raw = page.screenshot(type="jpeg", quality=max(1, min(100, int(quality))), full_page=False)
+            try:
+                meta = page.evaluate(_FRAME_META_JS)
+            except Exception:  # health: allow BLE001 -- a navigating page still yields its frame
+                meta = None
+            return bytes(raw), meta if isinstance(meta, dict) else {}
+
+        return self._invoke(op, timeout)
 
     def get_cookies(self, *, timeout: Optional[float] = None) -> list[dict]:
         return self._invoke(lambda: list(self._context.cookies()), timeout)
