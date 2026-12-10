@@ -207,6 +207,38 @@ class RpcError(RuntimeError):
         self.data = data or {}
 
 
+_ERROR_HINTS: dict[str, str] = {
+    "unknown_execution": "A previous turn was interrupted when Hermes restarted. Retry your message (or send /discard to clear the paused turn).",
+    "session_busy": "Hermes is still finishing a reply in this chat — wait a moment or tap Stop first.",
+    "stale_generation": "This conversation updated in another window — please resend your message.",
+    "revision_conflict": "This conversation changed in another window — please try again.",
+    "not_found": "Conversation not found — it may have been deleted or archived.",
+    "profile_mismatch": "Profile mismatch on this session — reopen the bot chat and try again.",
+    "runtime_draining": "Hermes is restarting right now — try again in a few seconds.",
+}
+
+
+def friendly_error_message(exc: BaseException) -> str:
+    """Format an RPC / runtime error into clear, actionable Interfrange UI copy (keeping the code for debugging)."""
+    raw = str(exc).strip() or exc.__class__.__name__
+    low = raw.lower()
+    data = getattr(exc, "data", None)
+    detail = ""
+    if isinstance(data, dict):
+        field = str(data.get("field") or "").strip()
+        reason = str(data.get("reason") or data.get("detail") or "").strip()
+        extra = ", ".join(x for x in (reason, f"field={field}" if field else "") if x)
+        if extra:
+            detail = f" ({extra})"
+
+    for key, hint in _ERROR_HINTS.items():
+        if key in low:
+            return f"{hint} [{key}{detail}]"
+    if "permission_denied" in low:
+        return f"Permission denied on this session — try reopening the thread. [permission_denied{detail}]"
+    return f"{raw}{detail}" if detail and detail not in raw else raw
+
+
 _BOUND_RUNNER: Any = None
 _AUTH_CONN: Any = None
 _TRANSPORT = FrangeEventTransport()
@@ -307,16 +339,23 @@ def ensure_authority_connection() -> tuple[Any, FrangeEventTransport]:
     if _AUTH_CONN is not None and getattr(_AUTH_CONN, "authority", None) is authority:
         return _AUTH_CONN, _TRANSPORT
 
-    try:
-        from gateway.session_controls import AuthorityConnection
-        from gateway.session_contract import OPERATOR_CAPABILITIES
-        caps = sorted(OPERATOR_CAPABILITIES)
-    except Exception:
-        from gateway.session_controls import AuthorityConnection
-        caps = [
-            "session:read", "session:write", "session:create", "session:delete",
-            "session:control", "profile:read", "profile:write", "groups:read", "groups:write",
-        ]
+    from gateway.session_controls import AuthorityConnection
+    caps = sorted({
+        "session:create",
+        "session:read",
+        "session:submit",
+        "session:control",
+        "session:approve",
+        "session:respond",
+        "session:end",
+        "session:reset",
+        "session:start",
+        "session:operator",
+        "http:owner",
+        "profiles:create",
+        "groups:read",
+        "groups:write",
+    })
 
     try:
         from gateway.owner_identity import host_owner_subject

@@ -24,6 +24,7 @@ from .state import (
     RpcError,
     dispatch_rpc,
     ensure_subscribed,
+    friendly_error_message,
     get_fences,
     get_registry,
     get_tool_result,
@@ -474,7 +475,7 @@ def register_thread_routes(app_routes: list, *, cache: SwrCache, hub: FrangePush
             payload = await _adopt_resumed(sid, resumed, profile=profile, status_only=status_only, lazy_tools=lazy_tools)
             return JSONResponse(payload)
         except Exception as exc:
-            return JSONResponse({"error": str(exc)}, status_code=502)
+            return JSONResponse({"error": friendly_error_message(exc)}, status_code=502)
 
     async def open_bot(req: Request) -> JSONResponse:
         try:
@@ -504,7 +505,7 @@ def register_thread_routes(app_routes: list, *, cache: SwrCache, hub: FrangePush
             payload = await _adopt_resumed(tid, resumed, profile=bot_profile, status_only=status_only, lazy_tools=lazy_tools)
             return JSONResponse(payload)
         except Exception as exc:
-            return JSONResponse({"error": str(exc)}, status_code=502)
+            return JSONResponse({"error": friendly_error_message(exc)}, status_code=502)
 
     async def tool_result_get(req: Request) -> JSONResponse:
         sid = (req.query_params.get("sessionId") or "").strip()
@@ -529,7 +530,7 @@ def register_thread_routes(app_routes: list, *, cache: SwrCache, hub: FrangePush
             res = await dispatch_rpc("model.options", params, profile=profile)
             return JSONResponse(res if isinstance(res, dict) else {})
         except Exception as exc:
-            return JSONResponse({"error": str(exc)}, status_code=502)
+            return JSONResponse({"error": friendly_error_message(exc)}, status_code=502)
 
     async def thread_model_post(req: Request) -> JSONResponse:
         try:
@@ -544,7 +545,7 @@ def register_thread_routes(app_routes: list, *, cache: SwrCache, hub: FrangePush
                 get_registry().set_fusion(rec["sessionId"], None)
             return JSONResponse(res)
         except Exception as exc:
-            return JSONResponse({"error": str(exc)}, status_code=502)
+            return JSONResponse({"error": friendly_error_message(exc)}, status_code=502)
 
     async def fusion_status(_req: Request) -> JSONResponse:
         key = resolve_fusion_key()
@@ -578,7 +579,7 @@ def register_thread_routes(app_routes: list, *, cache: SwrCache, hub: FrangePush
                 return JSONResponse({"enabled": False})
             return JSONResponse({"error": "Set enabled to true or false"}, status_code=400)
         except Exception as exc:
-            return JSONResponse({"error": str(exc)}, status_code=502)
+            return JSONResponse({"error": friendly_error_message(exc)}, status_code=502)
 
     async def thread_steer(req: Request) -> JSONResponse:
         try:
@@ -607,7 +608,7 @@ def register_thread_routes(app_routes: list, *, cache: SwrCache, hub: FrangePush
                         raise
             raise last_err or RuntimeError("steer failed")
         except Exception as exc:
-            return JSONResponse({"error": str(exc)}, status_code=502)
+            return JSONResponse({"error": friendly_error_message(exc)}, status_code=502)
 
     async def thread_interrupt(req: Request) -> JSONResponse:
         try:
@@ -619,7 +620,7 @@ def register_thread_routes(app_routes: list, *, cache: SwrCache, hub: FrangePush
             await dispatch_rpc("session.interrupt", {"session_id": sid, "execution_generation": gen}, profile=rec.get("profile"))
             return JSONResponse({"ok": True})
         except Exception as exc:
-            return JSONResponse({"error": str(exc)}, status_code=502)
+            return JSONResponse({"error": friendly_error_message(exc)}, status_code=502)
 
     async def prompts_respond(req: Request) -> JSONResponse:
         try:
@@ -640,7 +641,7 @@ def register_thread_routes(app_routes: list, *, cache: SwrCache, hub: FrangePush
             )
             return JSONResponse(res if isinstance(res, dict) else {"ok": True})
         except Exception as exc:
-            return JSONResponse({"error": str(exc)}, status_code=502)
+            return JSONResponse({"error": friendly_error_message(exc)}, status_code=502)
 
     async def list_requests(req: Request) -> JSONResponse:
         sid = req.query_params.get("session_id")
@@ -683,7 +684,7 @@ def register_thread_routes(app_routes: list, *, cache: SwrCache, hub: FrangePush
                 return JSONResponse(res if isinstance(res, dict) else {"ok": True})
             return JSONResponse({"ok": True, "mode": mode})
         except Exception as exc:
-            return JSONResponse({"error": str(exc)}, status_code=502)
+            return JSONResponse({"error": friendly_error_message(exc)}, status_code=502)
 
     app_routes.extend([
         Route("/api/threads/open", open_thread, methods=["POST"]),

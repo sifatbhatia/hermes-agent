@@ -37,6 +37,7 @@ from .state import (
     RpcError,
     dispatch_rpc,
     ensure_subscribed,
+    friendly_error_message,
     get_registry,
     get_transport,
     learn_fences,
@@ -486,14 +487,15 @@ def register_agui_routes(app_routes: list, *, cache: SwrCache, hub: FrangePushHu
                         yield _sse({"type": "CUSTOM", "name": "hermes.turn.metrics", "value": metrics, "timestamp": _now_ms()})
 
                         if ev == "turn.error":
-                            yield _sse({"type": "RUN_ERROR", "message": str(payload.get("error") or "turn failed"), "timestamp": _now_ms()})
+                            err_raw = str(payload.get("error") or "turn failed")
+                            yield _sse({"type": "RUN_ERROR", "message": friendly_error_message(RuntimeError(err_raw)), "timestamp": _now_ms()})
                         else:
                             yield _sse({"type": "RUN_FINISHED", "threadId": thread_id, "runId": run_id, "timestamp": _now_ms()})
                         hub.publish("sessions")
                         break
 
             except Exception as exc:
-                yield _sse({"type": "RUN_ERROR", "message": str(exc), "timestamp": _now_ms()})
+                yield _sse({"type": "RUN_ERROR", "message": friendly_error_message(exc), "timestamp": _now_ms()})
             finally:
                 off()
 
