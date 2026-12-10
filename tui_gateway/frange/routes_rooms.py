@@ -814,7 +814,12 @@ def register_room_routes(app_routes: list, *, cache: SwrCache, hub: FrangePushHu
             }
 
         try:
-            payload = await cache.get(f"rooms:{limit}", 5.0, 45.0, _load) if (offset == 0 and not inc) else await _load()
+            if offset == 0 and not inc:
+                payload = await cache.get(f"rooms:{limit}", 5.0, 45.0, _load)
+                if not payload.get("available"):
+                    cache.invalidate("rooms")
+            else:
+                payload = await _load()
             return JSONResponse(payload)
         except Exception as exc:
             return _err_resp(exc)

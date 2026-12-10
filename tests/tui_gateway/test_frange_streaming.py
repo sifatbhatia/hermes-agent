@@ -276,3 +276,24 @@ def test_room_shaping_and_event_projection_matches_client_contract() -> None:
     assert len(presence) == 1
     assert "Chloe" in presence[0]["label"]
 
+
+def test_thinking_delta_stays_separate_from_reasoning_content() -> None:
+    tr = AguiTurnTranslator("sess-th", "adm-th", base_id="th1")
+    out: list[dict] = []
+    for f in [
+        _rpc_event("thinking.delta", "sess-th", {"text": "(¬‿¬) brainstorming..."}, admission_id="adm-th"),
+        _rpc_event("reasoning.delta", "sess-th", {"text": "Investigating skill and project"}, admission_id="adm-th"),
+        _rpc_event("thinking.delta", "sess-th", {"text": "(ᵔ_ᵔ) reasoning..."}, admission_id="adm-th"),
+        _rpc_event("message.delta", "sess-th", {"text": "All set."}, admission_id="adm-th"),
+        _rpc_event("message.complete", "sess-th", {}, admission_id="adm-th"),
+    ]:
+        evs, _, _ = tr.handle_frame(f)
+        out.extend(evs)
+
+    thinking = [e["value"]["text"] for e in out if e["type"] == "CUSTOM" and e.get("name") == "hermes.thinking"]
+    reasoning = "".join(e["delta"] for e in out if e["type"] == "REASONING_MESSAGE_CONTENT")
+    assert thinking == ["(¬‿¬) brainstorming...", "(ᵔ_ᵔ) reasoning..."]
+    assert reasoning == "Investigating skill and project"
+    assert "brainstorming" not in reasoning
+
+

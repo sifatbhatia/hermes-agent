@@ -371,8 +371,6 @@ def register_media_routes(app_routes: list) -> None:
             raw = base64.b64decode(raw_b64)
             if not raw:
                 return JSONResponse({"error": "empty upload"}, status_code=400)
-            if len(raw) > _MAX_UPLOAD_BYTES:
-                return JSONResponse({"error": "file is over the 25 MB limit"}, status_code=400)
             name = str(body.get("name") or "file")[:200]
             mime = str(body.get("mimeType") or "application/octet-stream")[:120]
             uid = _UPLOADS.put(raw, name=name, mime_type=mime)

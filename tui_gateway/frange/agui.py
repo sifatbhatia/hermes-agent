@@ -296,7 +296,7 @@ class AguiTurnTranslator:
             self._advance_segment()
             return out, False, None
 
-        if ev in ("reasoning.delta", "reasoning.available", "thinking.delta"):
+        if ev in ("reasoning.delta", "reasoning.available"):
             delta = payload.get("text")
             if isinstance(delta, str) and delta:
                 self._advance_segment()
@@ -304,6 +304,19 @@ class AguiTurnTranslator:
                     self.reasoning_open = True
                     out.append({"type": "REASONING_MESSAGE_START", "messageId": f"{self.msg_id}-reasoning", "role": "reasoning", "timestamp": _now_ms()})
                 out.append({"type": "REASONING_MESSAGE_CONTENT", "messageId": f"{self.msg_id}-reasoning", "delta": delta, "timestamp": _now_ms()})
+            return out, False, None
+
+        if ev == "thinking.delta":
+            # Kawaii spinner status (e.g. "(¬‿¬) brainstorming..."). Keep it strictly separate
+            # from reasoning content so the collapsible Work header displays it without polluting
+            # the expanded reasoning transcript.
+            status_text = str(payload.get("text") or "").strip()
+            out.append({
+                "type": "CUSTOM",
+                "name": "hermes.thinking",
+                "value": {"text": status_text},
+                "timestamp": _now_ms(),
+            })
             return out, False, None
 
         if ev == "message.delta":
@@ -569,6 +582,25 @@ class AguiTurnTranslator:
         return out, False, None
 
 
+def _stage_fallback_disk(raw_bytes: bytes, *, name: str, profile: str | None) -> str:
+    """Persist an uploaded file into Hermes's own cache dir when RPC staging rejects size or source."""
+    import os
+    from pathlib import Path
+
+    try:
+        from hermes_constants import get_default_hermes_root
+        root = Path(get_default_hermes_root())
+    except Exception:
+        root = Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes"))
+    home = root / "profiles" / profile if (profile and profile != "default") else root
+    dest_dir = home / "cache" / "documents" / "interfrange-uploads"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", name)[:120] or "file.bin"
+    target = dest_dir / f"{uuid.uuid4().hex[:10]}_{safe}"
+    target.write_bytes(raw_bytes)
+    return str(target)
+
+
 async def _stage_prompt(session_id: str, content: Any, *, profile: str | None) -> str:
     if isinstance(content, str):
         return content
@@ -596,6 +628,7 @@ async def _stage_prompt(session_id: str, content: Any, *, profile: str | None) -
         given = str(meta.get("filename") or meta.get("name") or "").strip()
         name = re.sub(r"[\\/]", "_", given) if given else f"attachment-{idx + 1}.bin"
         mime = str(src.get("mimeType") or "application/octet-stream")
+        raw_bytes: bytes | None = None
         b64_val = ""
 
         if src.get("type") == "url" and isinstance(src.get("value"), str) and src["value"].startswith("upload:"):
@@ -607,26 +640,39 @@ async def _stage_prompt(session_id: str, content: Any, *, profile: str | None) -
                 b64_val = base64.b64encode(raw_bytes).decode("ascii")
         elif src.get("type") == "data" and isinstance(src.get("value"), str):
             b64_val = src["value"]
+            try:
+                raw_bytes = base64.b64decode(b64_val)
+            except Exception:
+                raw_bytes = None
 
-        if not b64_val:
+        if not b64_val or not raw_bytes:
             failed.append(name)
             continue
 
         async def _attach_file() -> None:
-            res = await dispatch_rpc(
-                "file.attach",
-                {"session_id": session_id, "data_url": f"data:{mime};base64,{b64_val}", "name": name},
-                profile=profile,
-            )
-            ref_text = (res or {}).get("ref_text") if isinstance(res, dict) else None
-            if ref_text:
-                refs.append(str(ref_text))
+            try:
+                res = await dispatch_rpc(
+                    "file.attach",
+                    {"session_id": session_id, "data_url": f"data:{mime};base64,{b64_val}", "name": name},
+                    profile=profile,
+                )
+                ref_text = (res or {}).get("ref_text") if isinstance(res, dict) else None
+                if ref_text:
+                    refs.append(str(ref_text))
+                    return
+            except Exception:
+                pass
+            # Direct disk fallback: handles large files (>25 MB) and Telegram-source sessions where
+            # `file.attach` refuses because `policy_for_source` has no local-launch policy.
+            saved = await asyncio.to_thread(_stage_fallback_disk, raw_bytes, name=name, profile=profile)
+            if ptype == "image" or mime.startswith("image/"):
+                refs.append(f"[User attached image: {name}] (saved at {saved})")
             else:
-                failed.append(name)
+                refs.append(f"@file:{saved}")
 
         try:
             ext = _image_ext(mime, name) if ptype == "image" else None
-            if ptype == "image" and ext:
+            if ptype == "image" and ext and len(raw_bytes) <= 24 * 1024 * 1024:
                 base = name.rsplit(".", 1)[0] if "." in name else name
                 img_name = f"{base}.{ext}"
                 try:

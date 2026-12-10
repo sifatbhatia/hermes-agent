@@ -66,6 +66,10 @@ _MACHINERY_DETAIL_MAX = 20_000
 _GW_TIMESTAMP_RE = re.compile(
     r"^\[(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(?:\s+[A-Za-z0-9_/+:-]{2,12})?\]\s*"
 )
+_MODEL_SWITCH_NOTE_RE = re.compile(
+    r"^\[Note:\s*model was just switched[^\]]*\]\s*",
+    re.IGNORECASE,
+)
 _STEER_WRAPPER_RE = re.compile(
     r"^\s*\[OUT-OF-BAND USER MESSAGE[^\]]*\]\s*\n?(.*?)(?:\n?\s*\[/OUT-OF-BAND USER MESSAGE\])?\s*$",
     re.DOTALL,
@@ -340,7 +344,12 @@ def _clean_user_message(text: str) -> str:
     m_steer = _STEER_WRAPPER_RE.match(s)
     if m_steer:
         s = m_steer.group(1)
-    s = _GW_TIMESTAMP_RE.sub("", s.lstrip(), count=1)
+    while True:
+        prev = s
+        s = _MODEL_SWITCH_NOTE_RE.sub("", s.lstrip(), count=1)
+        s = _GW_TIMESTAMP_RE.sub("", s.lstrip(), count=1)
+        if s == prev:
+            break
 
     out_lines: list[str] = []
     attached_names: set[str] = set()
