@@ -179,6 +179,40 @@ def test_sampler_is_idle_without_a_viewer_and_never_queues_behind_the_agent(tmp_
     assert sampled and all(c["skip_if_busy"] for c in sampled)
 
 
+def test_an_unknown_session_never_resolves_to_another_conversations_browser(tmp_path: Path, monkeypatch) -> None:
+    import pytest
+
+    drv = _CoalescedDriver()
+    mgr = _manager(monkeypatch, tmp_path, drv)
+    # Another conversation (a Telegram bot, say) is the most recent browser in the registry.
+    mgr.begin_exec("telegram-session", task_id="telegram-session", code="# Bot browsing")
+    mgr.end_exec("telegram-session", success=True)
+    shots = tmp_path / "cache" / "screenshots"
+    (shots / "browser_live_old-thread_1000.jpg").write_bytes(b"old thread's own snapshot")
+
+    # An old card from a different thread: its own history, never the bot's live browser.
+    assert mgr.get_status("old-thread") is None
+    assert mgr.get_frame("old-thread") == (b"old thread's own snapshot", "image/jpeg", 0)
+    assert mgr.get_frame("thread-with-no-history") is None
+    with pytest.raises(LookupError):
+        mgr.dispatch_input("old-thread", {"type": "click", "nx": 0.5, "ny": 0.5})
+    assert drv.actions == [], "nothing was sent to the other conversation's browser"
+
+    # `latest` still means the most recent browser for viewing, but cannot be used to control it.
+    assert mgr.get_status("latest")["sessionId"] == "telegram-session"
+    with pytest.raises(LookupError):
+        mgr.dispatch_input("latest", {"type": "click", "nx": 0.5, "ny": 0.5})
+    assert drv.actions == []
+
+    # The session's own id, and its registered aliases, still work.
+    mgr.begin_exec("thread-a", task_id="task-a", driver_session="cf-a", code="# Mine")
+    assert mgr.get_status("task-a")["sessionId"] == "thread-a"
+    assert mgr.get_status("cf-a")["sessionId"] == "thread-a"
+    mgr.dispatch_input("thread-a", {"type": "click", "nx": 0.5, "ny": 0.5})
+    assert ("click", 640.0, 400.0, "left", 1) in drv.actions
+    mgr.end_exec("thread-a", success=True)
+
+
 def test_frame_falls_back_to_the_persisted_snapshot_after_a_restart(tmp_path: Path, monkeypatch) -> None:
     shots = tmp_path / "cache" / "screenshots"
     shots.mkdir(parents=True)

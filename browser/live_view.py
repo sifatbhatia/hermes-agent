@@ -142,18 +142,21 @@ class LiveBrowserManager:
         self._scaled: dict[tuple[int, int, int], tuple[bytes, str]] = {}
 
     def _resolve_locked(self, session_id: str) -> Optional[LiveBrowserSession]:
-        if not session_id or session_id in ("latest", "active", "default"):
-            if self._latest_id and self._latest_id in self._sessions:
-                return self._sessions[self._latest_id]
-        if session_id in self._sessions:
-            return self._sessions[session_id]
-        target = self._aliases.get(session_id)
-        if target and target in self._sessions:
-            return self._sessions[target]
-        # Fallback: if only one active/recent browser exists, return it for matching prefix or latest.
-        if self._latest_id and self._latest_id in self._sessions:
-            return self._sessions[self._latest_id]
-        return None
+        """The session registered under ``session_id`` (or an alias of it), else None.
+
+        An id that is not registered NEVER resolves to some other session: every profile's browsing
+        (other threads, Telegram, cron, sub-agents) shares this registry, so "the most recent one"
+        would show — and let a viewer control — a browser that belongs to a different conversation.
+        Only the explicit ``latest`` aliases mean "most recent".
+        """
+        sid = (session_id or "").strip()
+        if sid in _LATEST_ALIASES:
+            return self._sessions.get(self._latest_id) if self._latest_id else None
+        state = self._sessions.get(sid)
+        if state is not None:
+            return state
+        target = self._aliases.get(sid)
+        return self._sessions.get(target) if target else None
 
     def _get_driver(self, state: LiveBrowserSession) -> Any:
         try:
@@ -576,7 +579,13 @@ class LiveBrowserManager:
             return state.frame_bytes, state.frame_mime, state.frame_seq, state.active
 
     def dispatch_input(self, session_id: str, action: dict[str, Any]) -> dict[str, Any]:
-        """Execute an interactive user takeover action against the live browser page."""
+        """Execute an interactive user takeover action against the live browser page.
+
+        Control requires the session's own id: ``latest`` is accepted for viewing only, because
+        "whichever browser ran most recently" is not something a viewer can knowingly drive.
+        """
+        if (session_id or "").strip() in _LATEST_ALIASES:
+            raise LookupError("A browser session id is required to control a browser")
         with self._lock:
             state = self._resolve_locked(session_id)
             if state is None:
