@@ -290,12 +290,18 @@ def ensure_authority_connection() -> tuple[Any, FrangeEventTransport]:
             "session:control", "profile:read", "profile:write", "groups:read", "groups:write",
         ]
 
+    try:
+        from gateway.owner_identity import host_owner_subject
+        owner_uid = host_owner_subject()
+    except Exception:
+        owner_uid = "frange"
+
     _AUTH_CONN = AuthorityConnection(
         authority,
         _TRANSPORT,
         {
-            "user_id": "frange",
-            "provider": "local",
+            "user_id": owner_uid,
+            "provider": "session-token",
             "profile_id": getattr(authority, "profile_id", ""),
             "capabilities": caps,
             "native_bootstrap": True,
