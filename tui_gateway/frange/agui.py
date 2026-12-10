@@ -6,7 +6,7 @@ Exposes ``GET /copilotkit/info``, ``POST /copilotkit/agent/hermes/run``, and
 - Out-of-band attachment staging (``image.attach_bytes`` + ``file.attach``)
 - Fusion lead/sidekick routing (``CUSTOM hermes.fusion.route``)
 - Automatic ``unknown_execution`` recovery via ``prompt.resolve_unknown``
-- Incremental streaming text deltas, reasoning deltas, tool calls, HITL approvals
+- Incremental streaming text deltas, reasoning deltas, tool calls, subagents, steps, status, HITL approvals
 - Live ``hermes-browser-live`` viewport cards + ``open-generative-ui`` (``ui-spec`` / ``::widget``)
 - ``MEDIA:`` rewriting to ``frange-media:`` + ``CUSTOM hermes.turn.metrics``
 """
@@ -40,9 +40,10 @@ from .state import (
     friendly_error_message,
     get_registry,
     get_transport,
-    learn_fences,
     mutate_session,
     resolve_unknown_executions,
+    store_tool_results,
+    unwrap_event_frame,
 )
 from .widgets import extract_widget_id, split_cards_and_text
 
@@ -56,6 +57,14 @@ _SURFACE_NOTE = (
 )
 _IMAGE_EXTS = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp"}
 _REACT_TOOL = "react_to_message"
+_MACHINERY_DISPLAY_KINDS = frozenset({
+    "process_complete",
+    "async_delegation_complete",
+    "internal_notification",
+    "plugin_card",
+})
+_UI_FENCE_OPEN_RE = re.compile(r"^\s*```(?:ui-spec|widget)\b", re.IGNORECASE)
+_FENCE_CLOSE_RE = re.compile(r"^\s*```\s*$")
 
 
 def _sse(event: dict[str, Any]) -> str:
@@ -74,6 +83,464 @@ def _image_ext(mime: str | None, name: str) -> str | None:
     if suf in ("png", "jpg", "jpeg", "gif", "webp"):
         return "jpg" if suf == "jpeg" else suf
     return None
+
+
+def _normalize_reactions(raw: Any) -> list[dict[str, str]]:
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, str]] = []
+    for item in raw:
+        if isinstance(item, dict):
+            emoji = str(item.get("emoji") or "").strip()
+            if emoji:
+                out.append({"emoji": emoji, "author": str(item.get("author") or item.get("by") or "agent")})
+        elif isinstance(item, str) and item.strip():
+            out.append({"emoji": item.strip(), "author": "agent"})
+    return out
+
+
+def _maybe_special_prefix(partial: str) -> bool:
+    """True when an incomplete line could still become a UI fence, `::widget`, `MEDIA:`, or local-path link."""
+    s = partial.lstrip()
+    if not s:
+        return False
+    if s.startswith(("`", "::", ":", "MEDIA:")):
+        return True
+    if len(s) < 6 and "MEDIA:".startswith(s):
+        return True
+    if "MEDIA:" in partial or "::widget" in partial or "](" in partial or "```" in partial:
+        return True
+    return False
+
+
+class AguiTurnTranslator:
+    """Stateful Hermes gateway-event -> AG-UI event translator (1:1 parity with bridge translate.ts)."""
+
+    def __init__(self, session_id: str, admission_id: str, *, base_id: str | None = None) -> None:
+        self.session_id = session_id
+        self.admission_id = admission_id
+        self.base_id = base_id or f"m-{uuid.uuid4().hex[:10]}"
+        self.seg = 0
+        self.msg_id = f"{self.base_id}-m0"
+        self.tools_open_in_seg = False
+        self.text_open = False
+        self.reasoning_open = False
+        self.open_step: str | None = None
+
+        self.line_buf = ""
+        self.in_fence = False
+        self.fence_buf = ""
+        self.ui_card_count = 0
+
+        self.model_name: str | None = None
+        self.provider_name: str | None = None
+        self.usage: dict[str, Any] = {}
+        self.tool_names: dict[str, str] = {}
+        self.tool_args_sent: set[str] = set()
+        self.quiet_tools: set[str] = set()
+        self.browser_tools: dict[str, dict[str, str]] = {}
+        self.children: set[str] = set()
+        self.working_children: set[str] = set()
+        self.last_widget_id: str | None = None
+
+    def _advance_segment(self) -> None:
+        if not self.tools_open_in_seg:
+            return
+        self.tools_open_in_seg = False
+        self.seg += 1
+        self.msg_id = f"{self.base_id}-m{self.seg}"
+
+    def _emit_text_delta(self, out: list[dict[str, Any]], text: str) -> None:
+        if not text:
+            return
+        if not self.text_open:
+            self.text_open = True
+            out.append({"type": "TEXT_MESSAGE_START", "messageId": self.msg_id, "role": "assistant", "timestamp": _now_ms()})
+        out.append({"type": "TEXT_MESSAGE_CONTENT", "messageId": self.msg_id, "delta": text, "timestamp": _now_ms()})
+
+    def _close_reasoning(self, out: list[dict[str, Any]]) -> None:
+        if self.reasoning_open:
+            self.reasoning_open = False
+            out.append({"type": "REASONING_MESSAGE_END", "messageId": f"{self.msg_id}-reasoning", "timestamp": _now_ms()})
+
+    def _close_text(self, out: list[dict[str, Any]]) -> None:
+        if self.text_open:
+            self.text_open = False
+            out.append({"type": "TEXT_MESSAGE_END", "messageId": self.msg_id, "timestamp": _now_ms()})
+
+    def _emit_cards_and_text(self, out: list[dict[str, Any]], raw_text: str) -> None:
+        rewritten = rewrite_agent_media(raw_text)
+        pieces = split_cards_and_text(rewritten, fallback_widget_id=self.last_widget_id)
+        for piece in pieces:
+            if piece["kind"] == "text":
+                if piece["text"]:
+                    self._emit_text_delta(out, piece["text"])
+            elif piece["kind"] == "activity":
+                self._close_reasoning(out)
+                self._close_text(out)
+                self.seg += 1
+                self.msg_id = f"{self.base_id}-m{self.seg}"
+                card_id = f"{self.base_id}-ui-{self.ui_card_count}"
+                self.ui_card_count += 1
+                out.append({
+                    "type": "ACTIVITY_SNAPSHOT",
+                    "messageId": card_id,
+                    "activityType": "open-generative-ui",
+                    "content": piece["content"],
+                    "timestamp": _now_ms(),
+                })
+
+    def _feed_text(self, out: list[dict[str, Any]], delta: str) -> None:
+        self.line_buf += delta
+        while "\n" in self.line_buf:
+            line, self.line_buf = self.line_buf.split("\n", 1)
+            full_line = line + "\n"
+            if self.in_fence:
+                self.fence_buf += full_line
+                if _FENCE_CLOSE_RE.match(line):
+                    block = self.fence_buf
+                    self.fence_buf = ""
+                    self.in_fence = False
+                    self._emit_cards_and_text(out, block)
+            else:
+                if _UI_FENCE_OPEN_RE.match(line):
+                    self.in_fence = True
+                    self.fence_buf = full_line
+                elif "::widget" in line:
+                    self._emit_cards_and_text(out, full_line)
+                else:
+                    self._emit_text_delta(out, rewrite_agent_media(full_line))
+
+        if not self.in_fence and self.line_buf and not _maybe_special_prefix(self.line_buf):
+            chunk = self.line_buf
+            self.line_buf = ""
+            self._emit_text_delta(out, chunk)
+
+    def _flush_text(self, out: list[dict[str, Any]]) -> None:
+        if self.in_fence:
+            block = self.fence_buf + self.line_buf
+            self.fence_buf = ""
+            self.line_buf = ""
+            self.in_fence = False
+            if block:
+                self._emit_cards_and_text(out, block)
+        elif self.line_buf:
+            tail = self.line_buf
+            self.line_buf = ""
+            if "::widget" in tail or "```ui-spec" in tail or "```widget" in tail:
+                self._emit_cards_and_text(out, tail)
+            else:
+                self._emit_text_delta(out, rewrite_agent_media(tail))
+
+    def _begin_tools(self, out: list[dict[str, Any]]) -> str:
+        self._flush_text(out)
+        self._close_reasoning(out)
+        self._close_text(out)
+        self.tools_open_in_seg = True
+        return f"{self.base_id}-t{self.seg}"
+
+    def _finish_turn(self, out: list[dict[str, Any]], *, failed: str | None = None) -> tuple[list[dict[str, Any]], bool, str | None]:
+        self._flush_text(out)
+        if self.open_step:
+            out.append({"type": "STEP_FINISHED", "stepName": self.open_step, "timestamp": _now_ms()})
+            self.open_step = None
+        self._close_reasoning(out)
+        self._close_text(out)
+        return out, True, failed
+
+    def handle_frame(self, frame: dict[str, Any]) -> tuple[list[dict[str, Any]], bool, str | None]:
+        """Translate one raw transport frame. Returns ``(agui_events, done, error_message)``."""
+        out: list[dict[str, Any]] = []
+
+        # Server -> client HITL JSON-RPC request arriving mid-turn
+        if "method" in frame and frame.get("id") is not None and "result" not in frame and "error" not in frame:
+            rid = str(frame["id"])
+            tname = f"hermes_request_{str(frame['method']).replace('.', '_')}"
+            params = frame.get("params") if isinstance(frame.get("params"), dict) else {}
+            parent = self._begin_tools(out)
+            out.append({"type": "TOOL_CALL_START", "toolCallId": rid, "toolCallName": tname, "parentMessageId": parent, "timestamp": _now_ms()})
+            out.append({"type": "TOOL_CALL_ARGS", "toolCallId": rid, "delta": json.dumps({**params, "requestId": rid}), "timestamp": _now_ms()})
+            out.append({"type": "TOOL_CALL_END", "toolCallId": rid, "timestamp": _now_ms()})
+            return out, False, None
+
+        ev_obj = unwrap_event_frame(frame)
+        frame_aid = ev_obj.get("admission_id")
+        if self.admission_id and frame_aid and str(frame_aid) != self.admission_id:
+            return out, False, None
+
+        ev = str(ev_obj.get("type") or ev_obj.get("event") or "")
+        payload = ev_obj.get("payload") if isinstance(ev_obj.get("payload"), dict) else {}
+
+        if isinstance(payload.get("model"), str) and payload["model"]:
+            self.model_name = payload["model"]
+        if isinstance(payload.get("provider"), str) and payload["provider"]:
+            self.provider_name = payload["provider"]
+        if isinstance(payload.get("usage"), dict):
+            self.usage = payload["usage"]
+
+        if ev == "message.start":
+            disp_kind = str(payload.get("display_kind") or "")
+            if disp_kind in _MACHINERY_DISPLAY_KINDS:
+                summary = str(payload.get("display_text") or "").strip() or "Background notice"
+                detail = str(payload.get("text") or "")
+                out.append({
+                    "type": "CUSTOM",
+                    "name": "hermes.system",
+                    "value": {"tone": "machinery", "summary": summary, "detail": detail},
+                    "timestamp": _now_ms(),
+                })
+            self._advance_segment()
+            return out, False, None
+
+        if ev in ("reasoning.delta", "reasoning.available", "thinking.delta"):
+            delta = payload.get("text")
+            if isinstance(delta, str) and delta:
+                self._advance_segment()
+                if not self.reasoning_open:
+                    self.reasoning_open = True
+                    out.append({"type": "REASONING_MESSAGE_START", "messageId": f"{self.msg_id}-reasoning", "role": "reasoning", "timestamp": _now_ms()})
+                out.append({"type": "REASONING_MESSAGE_CONTENT", "messageId": f"{self.msg_id}-reasoning", "delta": delta, "timestamp": _now_ms()})
+            return out, False, None
+
+        if ev == "message.delta":
+            delta = payload.get("text")
+            if isinstance(delta, str) and delta:
+                self._advance_segment()
+                self._close_reasoning(out)
+                self._feed_text(out, delta)
+            return out, False, None
+
+        if ev == "message.reaction":
+            out.append({
+                "type": "CUSTOM",
+                "name": "hermes.reaction",
+                "value": {
+                    "rowId": payload.get("row_id") if isinstance(payload.get("row_id"), int) else None,
+                    "role": str(payload.get("role") or "user"),
+                    "reactions": _normalize_reactions(payload.get("reactions")),
+                },
+                "timestamp": _now_ms(),
+            })
+            return out, False, None
+
+        if ev == "tool.start":
+            tid = str(payload.get("tool_id") or "")
+            if not tid:
+                return out, False, None
+            tname = str(payload.get("name") or "tool")
+            if tname == _REACT_TOOL:
+                self.quiet_tools.add(tid)
+                return out, False, None
+            self.tool_names[tid] = tname
+            parent = self._begin_tools(out)
+            out.append({"type": "TOOL_CALL_START", "toolCallId": tid, "toolCallName": f"hermes_{tname}", "parentMessageId": parent, "timestamp": _now_ms()})
+            args = payload.get("args")
+            args_txt = payload.get("args_text") if isinstance(payload.get("args_text"), str) else (json.dumps(args, ensure_ascii=False) if args is not None else "")
+            if args_txt and tid not in self.tool_args_sent:
+                self.tool_args_sent.add(tid)
+                out.append({"type": "TOOL_CALL_ARGS", "toolCallId": tid, "delta": args_txt, "timestamp": _now_ms()})
+            out.append({"type": "TOOL_CALL_END", "toolCallId": tid, "timestamp": _now_ms()})
+            if is_browser_tool(tname):
+                act_id = f"{self.base_id}-browser-{tid}"
+                card = build_browser_live_activity(self.session_id, active=True, args=args if args is not None else args_txt)
+                self.browser_tools[tid] = {"activityId": act_id, "label": card["label"], "url": card["url"]}
+                out.append({
+                    "type": "ACTIVITY_SNAPSHOT",
+                    "messageId": act_id,
+                    "activityType": "hermes-browser-live",
+                    "content": card,
+                    "timestamp": _now_ms(),
+                })
+            return out, False, None
+
+        if ev == "tool.generating":
+            tid = str(payload.get("tool_id") or "")
+            delta = payload.get("args_text") if isinstance(payload.get("args_text"), str) else (payload.get("delta") if isinstance(payload.get("delta"), str) else "")
+            if tid and delta and tid not in self.tool_args_sent and tid not in self.quiet_tools:
+                out.append({"type": "TOOL_CALL_ARGS", "toolCallId": tid, "delta": delta, "timestamp": _now_ms()})
+            return out, False, None
+
+        if ev == "tool.complete":
+            tid = str(payload.get("tool_id") or "")
+            if not tid:
+                return out, False, None
+            raw_result = payload.get("result")
+            if isinstance(payload.get("result_text"), str) and payload["result_text"]:
+                display_raw: Any = payload["result_text"]
+            elif isinstance(payload.get("summary"), str) and payload["summary"]:
+                display_raw = payload["summary"]
+            elif raw_result is not None:
+                display_raw = raw_result
+            else:
+                display_raw = ""
+            res_text = display_raw if isinstance(display_raw, str) else json.dumps(display_raw, ensure_ascii=False)
+
+            if tid in self.quiet_tools:
+                try:
+                    parsed = raw_result if isinstance(raw_result, dict) else json.loads(res_text)
+                    if isinstance(parsed, dict) and parsed.get("success"):
+                        out.append({
+                            "type": "CUSTOM",
+                            "name": "hermes.reaction",
+                            "value": {
+                                "rowId": parsed.get("row_id") if isinstance(parsed.get("row_id"), int) else None,
+                                "role": "user",
+                                "reactions": _normalize_reactions(parsed.get("reactions")),
+                            },
+                            "timestamp": _now_ms(),
+                        })
+                except Exception:
+                    pass
+                return out, False, None
+
+            capped = res_text[:20_000]
+            store_tool_results(self.session_id, {tid: capped})
+
+            if self.tool_names.get(tid) == "widget":
+                raw_widget = raw_result if isinstance(raw_result, str) else (json.dumps(raw_result, ensure_ascii=False) if raw_result is not None else res_text)
+                wid = extract_widget_id(raw_widget)
+                if wid:
+                    self.last_widget_id = wid
+
+            bcard = self.browser_tools.get(tid)
+            if bcard:
+                settled = build_browser_live_activity(
+                    self.session_id,
+                    active=False,
+                    result=raw_result if raw_result is not None else display_raw,
+                    fallback_label=bcard["label"],
+                    fallback_url=bcard["url"],
+                    ts=time.time(),
+                )
+                out.append({
+                    "type": "ACTIVITY_SNAPSHOT",
+                    "messageId": bcard["activityId"],
+                    "activityType": "hermes-browser-live",
+                    "content": settled,
+                    "timestamp": _now_ms(),
+                })
+
+            out.append({"type": "TOOL_CALL_RESULT", "messageId": f"res-{tid}", "toolCallId": tid, "content": capped, "timestamp": _now_ms()})
+            if payload.get("inline_diff") or payload.get("image_path") or payload.get("todos"):
+                out.append({
+                    "type": "CUSTOM",
+                    "name": "hermes.tool.extras",
+                    "value": {
+                        "toolId": tid,
+                        "inlineDiff": payload.get("inline_diff"),
+                        "imagePath": payload.get("image_path"),
+                        "todos": payload.get("todos"),
+                    },
+                    "timestamp": _now_ms(),
+                })
+            return out, False, None
+
+        if ev in ("subagent.spawn_requested", "subagent.start"):
+            child_id = str(payload.get("subagent_id") or "")
+            if not child_id:
+                return out, False, None
+            if ev == "subagent.start" and child_id not in self.working_children:
+                self.working_children.add(child_id)
+                out.append({"type": "CUSTOM", "name": "hermes.subagent", "value": {"id": child_id, "phase": "running"}, "timestamp": _now_ms()})
+            if child_id in self.children:
+                return out, False, None
+            self.children.add(child_id)
+            tool_id = f"subagent-{child_id}"
+            parent = self._begin_tools(out)
+            out.append({"type": "TOOL_CALL_START", "toolCallId": tool_id, "toolCallName": "hermes_delegated_agent", "parentMessageId": parent, "timestamp": _now_ms()})
+            goal = str(payload.get("goal") or payload.get("text") or "").strip()
+            model = str(payload.get("model") or "").strip()
+            details = "\n".join(x for x in (goal, f"Model: {model}" if model else "") if x)
+            if details:
+                out.append({"type": "TOOL_CALL_ARGS", "toolCallId": tool_id, "delta": details, "timestamp": _now_ms()})
+            out.append({"type": "TOOL_CALL_END", "toolCallId": tool_id, "timestamp": _now_ms()})
+            return out, False, None
+
+        if ev == "subagent.complete":
+            child_id = str(payload.get("subagent_id") or "")
+            if not child_id or child_id not in self.children:
+                return out, False, None
+            if child_id in self.working_children:
+                self.working_children.discard(child_id)
+                out.append({"type": "CUSTOM", "name": "hermes.subagent", "value": {"id": child_id, "phase": "finished"}, "timestamp": _now_ms()})
+            status = str(payload.get("status") or "").strip()
+            summary = str(payload.get("summary") or "").strip()
+            content = "\n".join(x for x in (f"Status: {status}" if status else "Finished", summary) if x)
+            out.append({
+                "type": "TOOL_CALL_RESULT",
+                "messageId": f"subagent-result-{child_id}",
+                "toolCallId": f"subagent-{child_id}",
+                "content": content[:10_000],
+                "timestamp": _now_ms(),
+            })
+            return out, False, None
+
+        if ev == "agent.step":
+            iteration = payload.get("iteration")
+            if isinstance(iteration, int):
+                if self.open_step:
+                    out.append({"type": "STEP_FINISHED", "stepName": self.open_step, "timestamp": _now_ms()})
+                self.open_step = f"iteration-{iteration}"
+                out.append({"type": "STEP_STARTED", "stepName": self.open_step, "timestamp": _now_ms()})
+            return out, False, None
+
+        if ev == "status.update":
+            out.append({
+                "type": "CUSTOM",
+                "name": "hermes.status",
+                "value": {"text": payload.get("text") or payload.get("status") or "", "kind": payload.get("kind") or "status"},
+                "timestamp": _now_ms(),
+            })
+            return out, False, None
+
+        if ev == "todo.updated":
+            out.append({
+                "type": "CUSTOM",
+                "name": "hermes.todos",
+                "value": {"todos": payload.get("todos") if "todos" in payload else payload},
+                "timestamp": _now_ms(),
+            })
+            return out, False, None
+
+        if ev in ("approval.request", "clarify.request"):
+            kind = "approval" if ev == "approval.request" else "clarify"
+            prompt_id = str(payload.get("prompt_id") or "")
+            if not prompt_id:
+                return out, False, None
+            tool_id = f"canonical-{prompt_id}"
+            parent = self._begin_tools(out)
+            args_payload = {**payload, "promptId": prompt_id, "canonical": True}
+            if isinstance(ev_obj.get("execution_generation"), int) and "execution_generation" not in args_payload:
+                args_payload["execution_generation"] = ev_obj["execution_generation"]
+            out.append({"type": "TOOL_CALL_START", "toolCallId": tool_id, "toolCallName": f"hermes_prompt_{kind}", "parentMessageId": parent, "timestamp": _now_ms()})
+            out.append({"type": "TOOL_CALL_ARGS", "toolCallId": tool_id, "delta": json.dumps(args_payload, ensure_ascii=False), "timestamp": _now_ms()})
+            out.append({"type": "TOOL_CALL_END", "toolCallId": tool_id, "timestamp": _now_ms()})
+            return out, False, None
+
+        if ev in ("approval.settled", "clarify.settled"):
+            out.append({
+                "type": "CUSTOM",
+                "name": "hermes.request.settled",
+                "value": {"promptId": payload.get("prompt_id")},
+                "timestamp": _now_ms(),
+            })
+            return out, False, None
+
+        if ev == "error":
+            msg = str(payload.get("message") or payload.get("error") or "session error")
+            return self._finish_turn(out, failed=msg)
+
+        if ev in ("message.complete", "turn.complete", "turn.error", "turn.cancelled"):
+            err_msg: str | None = None
+            if ev == "turn.error":
+                err_msg = str(payload.get("error") or payload.get("message") or "turn failed")
+            elif isinstance(payload.get("error"), str) and payload["error"].strip():
+                err_msg = payload["error"].strip()
+            elif payload.get("status") == "error":
+                err_msg = str(payload.get("text") or "turn failed")
+            return self._finish_turn(out, failed=err_msg)
+
+        return out, False, None
 
 
 async def _stage_prompt(session_id: str, content: Any, *, profile: str | None) -> str:
@@ -191,8 +658,7 @@ def register_agui_routes(app_routes: list, *, cache: SwrCache, hub: FrangePushHu
             session_id = str(rec["sessionId"])
             profile = rec.get("profile")
 
-            # Guarantee AuthorityConnection is subscribed to this session before submit/mutate
-            # (prevents `permission_denied` / SUBSCRIPTION_REQUIRED on tabs opened before a gateway restart).
+            # Guarantee AuthorityConnection holds an active fanout subscription before submit/mutate.
             await ensure_subscribed(session_id, profile=profile)
 
             # Optional Fusion routing before submit (works on default + all 16 bots!)
@@ -249,10 +715,13 @@ def register_agui_routes(app_routes: list, *, cache: SwrCache, hub: FrangePushHu
             queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
 
             def _on_frame(frame: dict[str, Any]) -> None:
-                sid = frame.get("session_id")
+                ev_obj = unwrap_event_frame(frame)
+                sid = ev_obj.get("session_id")
                 if not sid and isinstance(frame.get("params"), dict):
                     sid = frame["params"].get("session_id")
-                if sid and sid != session_id:
+                if not sid:
+                    sid = frame.get("session_id")
+                if sid != session_id:
                     return
                 if not loop.is_closed():
                     loop.call_soon_threadsafe(queue.put_nowait, frame)
@@ -281,25 +750,12 @@ def register_agui_routes(app_routes: list, *, cache: SwrCache, hub: FrangePushHu
                         raise
 
                 admission_id = str((receipt or {}).get("admission_id") or "")
-                base_id = f"m-{uuid.uuid4().hex[:10]}"
-                msg_id = base_id
-                seg_n = 0
-                text_open = False
-                reasoning_open = False
-                buf_text: list[str] = []
-                in_special_block = False
-                last_widget_id: str | None = None
-                model_name: str | None = None
-                provider_name: str | None = None
-                usage: dict[str, Any] = {}
-                tool_names: dict[str, str] = {}
-                quiet_tools: set[str] = set()
-                browser_tools: dict[str, dict[str, str]] = {}
+                translator = AguiTurnTranslator(session_id, admission_id)
 
                 # Emit any already-open HITL requests for this session
                 for pending_req in get_transport().pending_requests(session_id):
                     tname = f"hermes_request_{pending_req['method'].replace('.', '_')}"
-                    yield _sse({"type": "TOOL_CALL_START", "toolCallId": pending_req["id"], "toolCallName": tname, "parentMessageId": msg_id, "timestamp": _now_ms()})
+                    yield _sse({"type": "TOOL_CALL_START", "toolCallId": pending_req["id"], "toolCallName": tname, "parentMessageId": translator.msg_id, "timestamp": _now_ms()})
                     yield _sse({"type": "TOOL_CALL_ARGS", "toolCallId": pending_req["id"], "delta": json.dumps({**pending_req["params"], "requestId": pending_req["id"]}), "timestamp": _now_ms()})
                     yield _sse({"type": "TOOL_CALL_END", "toolCallId": pending_req["id"], "timestamp": _now_ms()})
 
@@ -312,170 +768,27 @@ def register_agui_routes(app_routes: list, *, cache: SwrCache, hub: FrangePushHu
                         yield ": ping\n\n"
                         continue
 
-                    # HITL server->client request arriving mid-turn
-                    if "method" in frame and frame.get("id") is not None and "result" not in frame and "error" not in frame:
-                        rid = str(frame["id"])
-                        tname = f"hermes_request_{str(frame['method']).replace('.', '_')}"
-                        params = frame.get("params") if isinstance(frame.get("params"), dict) else {}
-                        yield _sse({"type": "TOOL_CALL_START", "toolCallId": rid, "toolCallName": tname, "parentMessageId": msg_id, "timestamp": _now_ms()})
-                        yield _sse({"type": "TOOL_CALL_ARGS", "toolCallId": rid, "delta": json.dumps({**params, "requestId": rid}), "timestamp": _now_ms()})
-                        yield _sse({"type": "TOOL_CALL_END", "toolCallId": rid, "timestamp": _now_ms()})
-                        continue
+                    events, done, failed = translator.handle_frame(frame)
+                    for agui_ev in events:
+                        yield _sse(agui_ev)
 
-                    frame_aid = frame.get("admission_id")
-                    if admission_id and frame_aid and str(frame_aid) != admission_id:
-                        continue
-
-                    ev = str(frame.get("event") or frame.get("type") or "")
-                    payload = frame.get("payload") if isinstance(frame.get("payload"), dict) else {}
-                    if isinstance(payload.get("model"), str) and payload["model"]:
-                        model_name = payload["model"]
-                    if isinstance(payload.get("provider"), str) and payload["provider"]:
-                        provider_name = payload["provider"]
-                    if isinstance(payload.get("usage"), dict):
-                        usage = payload["usage"]
-
-                    if ev in ("reasoning.delta", "reasoning.available"):
-                        delta = payload.get("text")
-                        if isinstance(delta, str) and delta:
-                            if not reasoning_open:
-                                reasoning_open = True
-                                yield _sse({"type": "REASONING_MESSAGE_START", "messageId": f"{msg_id}-reasoning", "role": "reasoning", "timestamp": _now_ms()})
-                            yield _sse({"type": "REASONING_MESSAGE_CONTENT", "messageId": f"{msg_id}-reasoning", "delta": delta, "timestamp": _now_ms()})
-
-                    elif ev == "message.delta":
-                        delta = payload.get("text")
-                        if isinstance(delta, str) and delta:
-                            if reasoning_open:
-                                reasoning_open = False
-                                yield _sse({"type": "REASONING_MESSAGE_END", "messageId": f"{msg_id}-reasoning", "timestamp": _now_ms()})
-                            buf_text.append(delta)
-                            joined = "".join(buf_text)
-                            # Hold streaming if inside a ```ui-spec / ```widget / ::widget / MEDIA: line so cards/images never flash raw syntax.
-                            if not in_special_block and ("```ui-spec" in joined or "```widget" in joined or "::widget" in joined or "MEDIA:" in joined):
-                                in_special_block = True
-                            if not in_special_block:
-                                if not text_open:
-                                    text_open = True
-                                    yield _sse({"type": "TEXT_MESSAGE_START", "messageId": msg_id, "role": "assistant", "timestamp": _now_ms()})
-                                yield _sse({"type": "TEXT_MESSAGE_CONTENT", "messageId": msg_id, "delta": delta, "timestamp": _now_ms()})
-
-                    elif ev == "tool.start":
-                        tid = str(payload.get("tool_id") or uuid.uuid4().hex[:8])
-                        tname = str(payload.get("name") or "tool")
-                        if tname == _REACT_TOOL:
-                            quiet_tools.add(tid)
-                            continue
-                        if text_open:
-                            text_open = False
-                            yield _sse({"type": "TEXT_MESSAGE_END", "messageId": msg_id, "timestamp": _now_ms()})
-                            seg_n += 1
-                            msg_id = f"{base_id}-s{seg_n}"
-                            buf_text.clear()
-                            in_special_block = False
-                        if reasoning_open:
-                            reasoning_open = False
-                            yield _sse({"type": "REASONING_MESSAGE_END", "messageId": f"{msg_id}-reasoning", "timestamp": _now_ms()})
-                        tool_names[tid] = tname
-                        yield _sse({"type": "TOOL_CALL_START", "toolCallId": tid, "toolCallName": f"hermes_{tname}", "parentMessageId": msg_id, "timestamp": _now_ms()})
-                        args = payload.get("args")
-                        args_txt = payload.get("args_text") or (json.dumps(args, ensure_ascii=False) if args is not None else "")
-                        if args_txt:
-                            yield _sse({"type": "TOOL_CALL_ARGS", "toolCallId": tid, "delta": str(args_txt), "timestamp": _now_ms()})
-                        yield _sse({"type": "TOOL_CALL_END", "toolCallId": tid, "timestamp": _now_ms()})
-
-                        if is_browser_tool(tname):
-                            act_id = f"{base_id}-browser-{tid}"
-                            card = build_browser_live_activity(session_id, active=True, args=args if args is not None else args_txt)
-                            browser_tools[tid] = {"activityId": act_id, "label": card["label"], "url": card["url"]}
-                            yield _sse({
-                                "type": "ACTIVITY_SNAPSHOT",
-                                "messageId": act_id,
-                                "activityType": "hermes-browser-live",
-                                "content": card,
-                                "timestamp": _now_ms(),
-                            })
-
-                    elif ev == "tool.complete":
-                        tid = str(payload.get("tool_id") or "")
-                        if not tid:
-                            continue
-                        raw_res = payload.get("result_text") or payload.get("summary") or payload.get("result") or ""
-                        res_text = raw_res if isinstance(raw_res, str) else json.dumps(raw_res, ensure_ascii=False)
-                        if tid in quiet_tools:
-                            try:
-                                parsed = json.loads(res_text)
-                                if isinstance(parsed, dict) and parsed.get("success"):
-                                    yield _sse({"type": "CUSTOM", "name": "hermes.reaction", "value": parsed, "timestamp": _now_ms()})
-                            except Exception:
-                                pass
-                            continue
-                        if tool_names.get(tid) == "widget":
-                            wid = extract_widget_id(res_text)
-                            if wid:
-                                last_widget_id = wid
-                        bcard = browser_tools.get(tid)
-                        if bcard:
-                            settled = build_browser_live_activity(
-                                session_id,
-                                active=False,
-                                result=raw_res,
-                                fallback_label=bcard["label"],
-                                fallback_url=bcard["url"],
-                                ts=time.time(),
-                            )
-                            yield _sse({
-                                "type": "ACTIVITY_SNAPSHOT",
-                                "messageId": bcard["activityId"],
-                                "activityType": "hermes-browser-live",
-                                "content": settled,
-                                "timestamp": _now_ms(),
-                            })
-                        yield _sse({"type": "TOOL_CALL_RESULT", "messageId": f"res-{tid}", "toolCallId": tid, "content": res_text[:20_000], "timestamp": _now_ms()})
-
-                    elif ev in ("message.complete", "turn.complete", "turn.error", "turn.cancelled"):
-                        if reasoning_open:
-                            reasoning_open = False
-                            yield _sse({"type": "REASONING_MESSAGE_END", "messageId": f"{msg_id}-reasoning", "timestamp": _now_ms()})
-
-                        full_text = "".join(buf_text)
-                        if in_special_block and full_text.strip():
-                            if text_open:
-                                text_open = False
-                                yield _sse({"type": "TEXT_MESSAGE_END", "messageId": msg_id, "timestamp": _now_ms()})
-                            rewritten = rewrite_agent_media(full_text)
-                            pieces = split_cards_and_text(rewritten, fallback_widget_id=last_widget_id)
-                            part_i = 0
-                            for piece in pieces:
-                                if piece["kind"] == "text" and piece["text"].strip():
-                                    pid = f"{msg_id}-r{part_i}"
-                                    part_i += 1
-                                    yield _sse({"type": "TEXT_MESSAGE_START", "messageId": pid, "role": "assistant", "timestamp": _now_ms()})
-                                    yield _sse({"type": "TEXT_MESSAGE_CONTENT", "messageId": pid, "delta": piece["text"], "timestamp": _now_ms()})
-                                    yield _sse({"type": "TEXT_MESSAGE_END", "messageId": pid, "timestamp": _now_ms()})
-                                elif piece["kind"] == "activity":
-                                    yield _sse({
-                                        "type": "ACTIVITY_SNAPSHOT",
-                                        "messageId": f"{msg_id}-ui{piece['index']}",
-                                        "activityType": "open-generative-ui",
-                                        "content": piece["content"],
-                                        "timestamp": _now_ms(),
-                                    })
-                        elif text_open:
-                            text_open = False
-                            yield _sse({"type": "TEXT_MESSAGE_END", "messageId": msg_id, "timestamp": _now_ms()})
-
+                    if done:
+                        usage = translator.usage
                         in_tok = usage.get("input_tokens") or usage.get("prompt_tokens")
                         out_tok = usage.get("output_tokens") or usage.get("completion_tokens")
                         cache_tok = usage.get("cache_read_tokens") or usage.get("cached_tokens") or usage.get("cache_read_input_tokens")
-                        cache_pct = min(100, round((cache_tok / in_tok) * 100)) if (isinstance(in_tok, (int, float)) and in_tok > 0 and isinstance(cache_tok, (int, float))) else None
+                        cache_pct = (
+                            min(100, round((cache_tok / in_tok) * 100))
+                            if (isinstance(in_tok, (int, float)) and in_tok > 0 and isinstance(cache_tok, (int, float)))
+                            else None
+                        )
 
                         yield _sse({"type": "CUSTOM", "name": "hermes.fusion", "value": {"active": bool(fusion_cfg)}, "timestamp": _now_ms()})
                         metrics: dict[str, Any] = {"durationMs": int((time.perf_counter() - started) * 1000)}
-                        if model_name:
-                            metrics["model"] = model_name
-                        if provider_name:
-                            metrics["provider"] = provider_name
+                        if translator.model_name:
+                            metrics["model"] = translator.model_name
+                        if translator.provider_name:
+                            metrics["provider"] = translator.provider_name
                         if in_tok is not None:
                             metrics["inputTokens"] = in_tok
                         if out_tok is not None:
@@ -486,9 +799,8 @@ def register_agui_routes(app_routes: list, *, cache: SwrCache, hub: FrangePushHu
                             metrics["cacheHitPct"] = cache_pct
                         yield _sse({"type": "CUSTOM", "name": "hermes.turn.metrics", "value": metrics, "timestamp": _now_ms()})
 
-                        if ev == "turn.error":
-                            err_raw = str(payload.get("error") or "turn failed")
-                            yield _sse({"type": "RUN_ERROR", "message": friendly_error_message(RuntimeError(err_raw)), "timestamp": _now_ms()})
+                        if failed:
+                            yield _sse({"type": "RUN_ERROR", "message": friendly_error_message(RuntimeError(failed)), "timestamp": _now_ms()})
                         else:
                             yield _sse({"type": "RUN_FINISHED", "threadId": thread_id, "runId": run_id, "timestamp": _now_ms()})
                         hub.publish("sessions")

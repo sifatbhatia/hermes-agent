@@ -616,8 +616,21 @@ def register_thread_routes(app_routes: list, *, cache: SwrCache, hub: FrangePush
             tid = str(body.get("threadId") or "").strip()
             rec = await ensure_thread_record(tid)
             sid = rec["sessionId"]
+            profile = rec.get("profile")
+            await ensure_subscribed(sid, profile=profile)
             _, gen = get_fences(sid)
-            await dispatch_rpc("session.interrupt", {"session_id": sid, "execution_generation": gen}, profile=rec.get("profile"))
+            try:
+                await dispatch_rpc("session.interrupt", {"session_id": sid, "execution_generation": gen}, profile=profile)
+            except RpcError as exc:
+                if isinstance(exc.data, dict) and isinstance(exc.data.get("execution_generation"), int):
+                    learn_fences(sid, exc.data)
+                    await dispatch_rpc(
+                        "session.interrupt",
+                        {"session_id": sid, "execution_generation": exc.data["execution_generation"]},
+                        profile=profile,
+                    )
+                else:
+                    raise
             return JSONResponse({"ok": True})
         except Exception as exc:
             return JSONResponse({"error": friendly_error_message(exc)}, status_code=502)
@@ -631,14 +644,27 @@ def register_thread_routes(app_routes: list, *, cache: SwrCache, hub: FrangePush
             value = str(body.get("value") or "")
             rec = await ensure_thread_record(tid)
             sid = rec["sessionId"]
+            profile = rec.get("profile")
+            await ensure_subscribed(sid, profile=profile)
             gen = body.get("generation") if isinstance(body.get("generation"), int) else get_fences(sid)[1]
             method = "approval.respond" if kind == "approval" else "clarify.respond"
-            key = "choice" if kind == "approval" else "response"
-            res = await dispatch_rpc(
-                method,
-                {"session_id": sid, "execution_generation": gen, "prompt_id": prompt_id, key: value},
-                profile=rec.get("profile"),
-            )
+            key = "choice" if kind == "approval" else "answer"
+            try:
+                res = await dispatch_rpc(
+                    method,
+                    {"session_id": sid, "execution_generation": gen, "prompt_id": prompt_id, key: value},
+                    profile=profile,
+                )
+            except RpcError as exc:
+                if isinstance(exc.data, dict) and isinstance(exc.data.get("execution_generation"), int):
+                    learn_fences(sid, exc.data)
+                    res = await dispatch_rpc(
+                        method,
+                        {"session_id": sid, "execution_generation": exc.data["execution_generation"], "prompt_id": prompt_id, key: value},
+                        profile=profile,
+                    )
+                else:
+                    raise
             return JSONResponse(res if isinstance(res, dict) else {"ok": True})
         except Exception as exc:
             return JSONResponse({"error": friendly_error_message(exc)}, status_code=502)

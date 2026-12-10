@@ -109,6 +109,13 @@ class ThreadRegistry:
             return existed
 
 
+def unwrap_event_frame(frame: dict[str, Any]) -> dict[str, Any]:
+    """Unwrap JSON-RPC 2.0 event notifications ``{"jsonrpc":"2.0","method":"event","params":{...}}``."""
+    if frame.get("method") == "event" and isinstance(frame.get("params"), dict):
+        return frame["params"]
+    return frame
+
+
 class FrangeEventTransport:
     """In-process transport attached to the host-scoped ``AuthorityConnection``.
 
@@ -158,7 +165,7 @@ class FrangeEventTransport:
             cb({"id": req_id, "result": result})
         return True
 
-    def write(self, frame: Any) -> None:
+    def write(self, frame: Any) -> bool:
         data: dict[str, Any] | None = None
         if isinstance(frame, dict):
             data = frame
@@ -169,9 +176,9 @@ class FrangeEventTransport:
                 if isinstance(parsed, dict):
                     data = parsed
             except Exception:
-                return
+                return True
         if data is None:
-            return
+            return True
 
         # Server -> client HITL request (has `id` + `method`)
         if "method" in data and data.get("id") is not None and "result" not in data and "error" not in data:
@@ -194,6 +201,8 @@ class FrangeEventTransport:
                 cb(data)
             except Exception:
                 logger.debug("FrangeEventTransport listener error", exc_info=True)
+        # Returning True is mandatory: FanoutTransport._drain detaches any peer whose write() is falsy.
+        return True
 
     def close(self) -> None:
         with self._lock:
@@ -313,13 +322,36 @@ def mark_subscribed(session_id: str, *, profile: str | None = None) -> None:
         _SUBSCRIBED.add((profile or "default", session_id))
 
 
+def _is_fanout_attached(session_id: str, profile: str | None) -> bool:
+    conn, transport = ensure_authority_connection()
+    if conn is None:
+        return False
+    target = conn
+    if profile and profile != "default":
+        try:
+            routed = conn._sibling_for(profile)
+            if routed is not None:
+                target = routed
+        except Exception:
+            return False
+    if session_id not in getattr(target, "subscriptions", {}):
+        return False
+    live = getattr(getattr(target, "authority", None), "sessions", {}).get(session_id)
+    if live is None:
+        return False
+    stream = getattr(live, "event_stream", None)
+    fanout = getattr(stream, "fanout", None)
+    return bool(fanout is not None and fanout.contains(transport))
+
+
 async def ensure_subscribed(session_id: str, *, profile: str | None = None, force: bool = False) -> None:
-    """Guarantee ``AuthorityConnection`` holds an active subscription for ``session_id`` before submit/mutate."""
+    """Guarantee ``AuthorityConnection`` holds an active fanout subscription for ``session_id``."""
     key = (profile or "default", session_id)
     if not force:
         with _SUBSCRIBED_LOCK:
-            if key in _SUBSCRIBED:
-                return
+            cached = key in _SUBSCRIBED
+        if cached and _is_fanout_attached(session_id, profile):
+            return
     resumed = await dispatch_rpc(
         "session.resume",
         {"session_id": session_id, "omit_messages": True},
@@ -398,10 +430,11 @@ def ensure_authority_connection() -> tuple[Any, FrangeEventTransport]:
 
 
 def _on_frame_learn(frame: dict[str, Any]) -> None:
-    sid = frame.get("session_id")
+    ev = unwrap_event_frame(frame)
+    sid = ev.get("session_id")
     if isinstance(sid, str) and sid:
-        learn_fences(sid, frame)
-        payload = frame.get("payload")
+        learn_fences(sid, ev)
+        payload = ev.get("payload")
         if isinstance(payload, dict):
             learn_fences(sid, payload)
 

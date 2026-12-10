@@ -49,14 +49,15 @@ class FrangePushHub:
             class _BroadcastSink:
                 """Minimal Transport duck-type receiving ``_broadcast_global_event`` frames."""
 
-                def write(self, frame: str | bytes) -> None:
+                def write(self, frame: dict[str, Any] | str | bytes) -> bool:
                     hub._handle_frame(frame)
+                    return True
 
                 def close(self) -> None:
                     pass
 
             sink = _BroadcastSink()
-            register_fn = getattr(gw_server, "_register_transport", None)
+            register_fn = getattr(gw_server, "register_live_transport", None) or getattr(gw_server, "_register_transport", None)
             if callable(register_fn):
                 register_fn(sink)
             else:
@@ -72,7 +73,7 @@ class FrangePushHub:
             return
         try:
             from tui_gateway import server as gw_server
-            unregister_fn = getattr(gw_server, "_unregister_transport", None)
+            unregister_fn = getattr(gw_server, "unregister_live_transport", None) or getattr(gw_server, "_unregister_transport", None)
             if callable(unregister_fn):
                 unregister_fn(self._transport)
             else:
@@ -83,14 +84,19 @@ class FrangePushHub:
         self._registered = False
         self._transport = None
 
-    def _handle_frame(self, frame: str | bytes) -> None:
-        try:
-            text = frame.decode("utf-8", errors="ignore") if isinstance(frame, (bytes, bytearray)) else str(frame)
-            data = json.loads(text)
-        except Exception:
-            return
+    def _handle_frame(self, frame: dict[str, Any] | str | bytes) -> None:
+        if isinstance(frame, dict):
+            data = frame
+        else:
+            try:
+                text = frame.decode("utf-8", errors="ignore") if isinstance(frame, (bytes, bytearray)) else str(frame)
+                data = json.loads(text)
+            except Exception:
+                return
         if not isinstance(data, dict):
             return
+        if data.get("method") == "event" and isinstance(data.get("params"), dict):
+            data = data["params"]
         ev = str(data.get("event") or data.get("type") or "")
         kind = _EVENT_TO_KIND.get(ev)
         if not kind:
