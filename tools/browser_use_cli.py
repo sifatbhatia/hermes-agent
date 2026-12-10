@@ -1022,9 +1022,11 @@ _HEADER_BASE = (
 )
 
 _HEADER_VISION = (
-    " Screenshots are attached to your context automatically: when the exec output contains a "
-    "capture_screenshot() path, the image arrives with this tool's result and you inspect it directly "
-    "with your own vision — never send browser screenshots to a separate vision tool."
+    " Visual eyes are built in: call see() for a Set-of-Mark numbered screenshot + interactive legend "
+    "(then click_mark(n) to click by sight), watch_clip(seconds=5) to capture playing video/Reels/TikTok "
+    "into a timestamped filmstrip, scroll_feed() / extract_feed_items() for YouTube/TikTok/IG/X feeds, "
+    "or capture_screenshot(). Any screenshot/filmstrip path printed arrives automatically in your native "
+    "vision — never send browser screenshots to a separate vision tool."
 )
 
 _TEXT_FIRST = (

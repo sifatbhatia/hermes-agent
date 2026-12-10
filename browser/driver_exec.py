@@ -560,6 +560,16 @@ def _namespace(ctx: _ExecContext) -> dict:
         "urllib": urllib, "Path": Path, "urlparse": urlparse,
     }
     ns.update(_helpers(ctx))
+    try:
+        from browser.eyes import build_eyes_helpers
+        ns.update(build_eyes_helpers(
+            ctx.driver,
+            workspace=ctx.workspace,
+            ensure_current=ns.get("_ensure_current"),
+            print_fn=capture_print,
+        ))
+    except Exception:
+        pass
     _inject_agent_helpers(ns, ctx.workspace)
     return ns
 

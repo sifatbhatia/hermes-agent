@@ -100,8 +100,8 @@ TOOLSETS = {
         "X (Twitter) Search.",
         ["x_search"],
     ),
-    "vision": _ts("Image analysis and vision tools", ["vision_analyze"]),
-    "video": _ts("Video analysis and understanding tools (opt-in, not in default toolset)", ["video_analyze"]),
+    "vision": _ts("Image analysis, visual browsing, and video watching tools", ["vision_analyze", "media_watch"]),
+    "video": _ts("Video analysis and understanding tools", ["video_analyze", "media_watch"]),
     "image_gen": _ts("Creative generation tools (images)", ["image_generate"]),
     "video_gen": _ts(
         "Video generation tools. Single ``video_generate`` tool covers text-to-video "
