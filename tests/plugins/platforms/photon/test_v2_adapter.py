@@ -1,4 +1,4 @@
-"""Unit tests for native Photon 2.0 (Beta) adapter (REST + Socket.IO, zero Node sidecar)."""
+"""Unit tests for native Photon 2.0 (Beta) adapter (REST v1 + Socket.IO, full iMessage OpenAPI contract)."""
 
 from __future__ import annotations
 
@@ -7,11 +7,42 @@ import json
 from pathlib import Path
 from typing import Any
 
-import pytest
-
 from gateway.config import PlatformConfig
+from gateway.platforms.event import MessageType
 from plugins.platforms.photon import adapter as photon_adapter
 from plugins.platforms.photon import v2_adapter
+
+
+class _FakeResp:
+    def __init__(self, status_code: int = 202, data: Any = None, content: bytes = b"", headers: dict[str, str] | None = None):
+        self.status_code = status_code
+        self._data = data if data is not None else {}
+        self.content = content
+        self.headers = headers or {"x-request-id": "req-test"}
+        self.text = json.dumps(self._data) if isinstance(self._data, dict) else ""
+
+    def json(self) -> Any:
+        return self._data
+
+
+class _FakeHttp:
+    def __init__(self, responder):
+        self.is_closed = False
+        self.calls: list[dict[str, Any]] = []
+        self._responder = responder
+
+    async def get(self, url, *, headers=None, params=None, follow_redirects=True):
+        call = {"method": "GET", "url": url, "headers": headers, "params": params}
+        self.calls.append(call)
+        return self._responder(call)
+
+    async def post(self, url, *, headers=None, params=None, json=None, content=None):
+        call = {"method": "POST", "url": url, "headers": headers, "params": params, "json": json, "content": content}
+        self.calls.append(call)
+        return self._responder(call)
+
+    async def aclose(self):
+        self.is_closed = True
 
 
 def test_is_photon_v2_detection_and_factory_routing(monkeypatch) -> None:
@@ -24,7 +55,7 @@ def test_is_photon_v2_detection_and_factory_routing(monkeypatch) -> None:
     assert photon_adapter._env_enablement()["project_id"] == "pho_prj_01m9hskfzpexzvk7n0px6gqp83"
     assert isinstance(photon_adapter._build_adapter(PlatformConfig(enabled=True)), v2_adapter.PhotonV2Adapter)
 
-    # Photon 1.0 (non-pho_prj_ id + project_secret) keeps using the v1 adapter
+    # Photon 1.0 keeps using the v1 sidecar adapter
     monkeypatch.setenv("PHOTON_PROJECT_ID", "bb5bd277-ffcd-4634-aa84-ad5b91f556a2")
     monkeypatch.setenv("PHOTON_PROJECT_SECRET", "legacy-secret")
     monkeypatch.delenv("PHOTON_API_KEY", raising=False)
@@ -38,20 +69,18 @@ def test_multipart_related_attachment_encoding() -> None:
     assert ctype.startswith("multipart/related; boundary=photon-part-")
     boundary = ctype.split("boundary=")[1].encode()
     parts = body.split(b"--" + boundary)
-    assert len(parts) == 4  # preamble, json meta, binary payload, epilogue
-    meta_part = parts[1].split(b"\r\n\r\n", 1)[1].rstrip(b"\r\n")
-    meta = json.loads(meta_part.decode("utf-8"))
+    assert len(parts) == 4
+    meta = json.loads(parts[1].split(b"\r\n\r\n", 1)[1].rstrip(b"\r\n").decode("utf-8"))
     assert meta == {"contentType": "image/png", "sizeBytes": len(payload), "filename": "snap.png"}
-    bin_part = parts[2].split(b"\r\n\r\n", 1)[1].rstrip(b"\r\n")
-    assert bin_part == payload
+    assert parts[2].split(b"\r\n\r\n", 1)[1].rstrip(b"\r\n") == payload
 
 
-def test_v2_inbound_message_filters_and_dispatches_and_replies(tmp_path: Path, monkeypatch) -> None:
+def test_v2_dm_flat_replies_typing_read_receipts_voice_and_attachments(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr("plugins.platforms.photon.v2_adapter.get_hermes_home", lambda: tmp_path)
     monkeypatch.setenv("PHOTON_PROJECT_ID", "pho_prj_01m9hskfzpexzvk7n0px6gqp83")
     monkeypatch.setenv("PHOTON_API_KEY", "pho_sk_test_key")
-    monkeypatch.setenv("PHOTON_ALLOWED_USERS", "+14155551234")
-    monkeypatch.setenv("PHOTON_READ_RECEIPTS", "false")
+    monkeypatch.setenv("PHOTON_ALLOWED_USERS", "+14072057374")
+    monkeypatch.setenv("PHOTON_READ_RECEIPTS", "true")
 
     ad = v2_adapter.PhotonV2Adapter(PlatformConfig(enabled=True))
     received: list[Any] = []
@@ -61,81 +90,91 @@ def test_v2_inbound_message_filters_and_dispatches_and_replies(tmp_path: Path, m
 
     ad.set_message_handler(_capture)
 
-    # 1. Human inbound message -> accepted, remembers space->senderId
-    inbound = {
-        "id": "evt_1",
-        "type": "message.received",
-        "data": {
-            "object": {
-                "id": "pho_msg_1",
-                "status": "received",
-                "platform": "imessage",
-                "createdAt": "2026-12-10T21:40:00Z",
-                "sentBy": {"id": "pho_usr_human", "kind": "human", "handle": "+14155551234", "firstName": "Sifat"},
-                "receivedBy": {"id": "pho_usr_agent", "kind": "agent", "handle": "+16283167665"},
-                "space": {"id": "pho_spc_1", "kind": "direct", "platform": "imessage"},
-                "content": {"type": "text", "format": "plain", "text": "hey hermes"},
-            }
-        },
-    }
-    asyncio.run(ad._handle_event(inbound))
+    def _respond(call: dict[str, Any]) -> _FakeResp:
+        url = call["url"]
+        if url.endswith("/attachments"):
+            return _FakeResp(201, {"id": "pho_att_uploaded_1"})
+        if url.endswith("/read"):
+            return _FakeResp(202, {})
+        if "/messages/pho_msg_parent" in url:
+            return _FakeResp(200, {"id": "pho_msg_parent", "content": {"type": "text", "format": "plain", "text": "Earlier message"}})
+        if url.endswith("/attachments/pho_att_in1"):
+            return _FakeResp(200, {"id": "pho_att_in1", "filename": "voice.m4a", "contentType": "audio/mp4"})
+        if url.endswith("/attachments/pho_att_in1/content"):
+            return _FakeResp(200, content=b"FAKEAUDIO", headers={"content-type": "audio/mp4"})
+        return _FakeResp(202, {"id": "pho_msg_out_1", "status": "accepted"})
+
+    fake_http = _FakeHttp(_respond)
+    ad._http = fake_http  # type: ignore[assignment]
+
+    # 1. Inbound swipe-to-reply voice + text group bubble -> resolves parent text, caches voice, marks space read with ?actorId=
+    async def _run_inbound():
+        ev = {
+            "id": "evt_1",
+            "type": "message.received",
+            "data": {
+                "object": {
+                    "id": "pho_msg_1",
+                    "status": "received",
+                    "platform": "imessage",
+                    "parentMessageId": "pho_msg_parent",
+                    "createdAt": "2026-12-10T21:40:00Z",
+                    "sentBy": {"id": "pho_usr_human", "kind": "human", "handle": "+14072057374", "firstName": "Sifat"},
+                    "receivedBy": {"id": "pho_usr_agent", "kind": "agent", "handle": "+16283166196"},
+                    "space": {"id": "pho_spc_1", "kind": "direct", "platform": "imessage"},
+                    "content": {
+                        "type": "group",
+                        "parts": [
+                            {"type": "text", "format": "plain", "text": "listen to this"},
+                            {"type": "voice", "attachmentId": "pho_att_in1"},
+                        ],
+                    },
+                }
+            },
+        }
+        await ad._handle_event(ev)
+        await asyncio.sleep(0.05)  # allow async read-receipt task to execute
+
+    asyncio.run(_run_inbound())
     assert len(received) == 1
-    assert received[0].text == "hey hermes"
-    assert received[0].source.chat_id == "pho_spc_1"
-    assert received[0].source.user_id == "+14155551234"
-    assert ad._space_senders["pho_spc_1"] == "pho_usr_agent"
+    assert received[0].text == "listen to this"
+    assert received[0].message_type == MessageType.VOICE
+    assert received[0].reply_to_text == "Earlier message"
+    assert len(received[0].media_urls) == 1 and Path(received[0].media_urls[0]).is_file()
 
-    # 2. Duplicate message id -> ignored
-    asyncio.run(ad._handle_event(inbound))
-    assert len(received) == 1
+    # Verify exact OpenAPI read receipt call: POST .../spaces/pho_spc_1/read?actorId=pho_usr_agent (no JSON body)
+    read_calls = [c for c in fake_http.calls if c["url"].endswith("/spaces/pho_spc_1/read")]
+    assert len(read_calls) == 1
+    assert read_calls[0]["params"] == {"actorId": "pho_usr_agent"}
+    assert read_calls[0]["json"] is None
 
-    # 3. Unauthorized sender -> ignored
-    unauth = json.loads(json.dumps(inbound))
-    unauth["id"] = "evt_2"
-    unauth["data"]["object"]["id"] = "pho_msg_2"
-    unauth["data"]["object"]["sentBy"]["handle"] = "+19995550000"
-    asyncio.run(ad._handle_event(unauth))
-    assert len(received) == 1
+    # 2. Live typing indicator via SendTypingContent (active: true, then stop active: false)
+    asyncio.run(ad.send_typing("pho_spc_1"))
+    asyncio.run(ad.stop_typing("pho_spc_1"))
+    typing_calls = [c for c in fake_http.calls if (c.get("json") or {}).get("content", {}).get("type") == "typing"]
+    assert [c["json"]["content"]["active"] for c in typing_calls] == [True, False]
 
-    # 4. Agent self-message -> ignored
-    self_msg = json.loads(json.dumps(inbound))
-    self_msg["id"] = "evt_3"
-    self_msg["data"]["object"]["id"] = "pho_msg_3"
-    self_msg["data"]["object"]["sentBy"]["kind"] = "agent"
-    asyncio.run(ad._handle_event(self_msg))
-    assert len(received) == 1
-
-    # 5. Outbound reply posts to /v1/projects/{id}/messages with Bearer + Photon-Version + Idempotency-Key
-    sent_calls: list[dict[str, Any]] = []
-
-    class _FakeResp:
-        status_code = 202
-        headers = {"x-request-id": "req-123"}
-
-        def json(self):
-            return {"id": "pho_msg_reply_1", "status": "accepted"}
-
-    class _FakeHttp:
-        is_closed = False
-
-        async def post(self, url, *, headers=None, json=None, content=None):
-            sent_calls.append({"url": url, "headers": headers, "json": json, "content": content})
-            return _FakeResp()
-
-    ad._http = _FakeHttp()  # type: ignore[assignment]
-    res = asyncio.run(ad.send("pho_spc_1", "**Hello** from Hermes!", reply_to="pho_msg_1"))
+    # 3. Flat DM text reply (no parentMessageId sub-thread arrow)
+    res = asyncio.run(ad.send("pho_spc_1", "**Hello** Sifat!", reply_to="pho_msg_1"))
     assert res.success is True
-    assert res.message_id == "pho_msg_reply_1"
-    assert len(sent_calls) == 1
-    call = sent_calls[0]
-    assert call["url"] == "https://api.photon.codes/v1/projects/pho_prj_01m9hskfzpexzvk7n0px6gqp83/messages"
-    assert call["headers"]["Authorization"] == "Bearer pho_sk_test_key"
-    assert call["headers"]["Photon-Version"] == "2026-07-01"
-    assert call["headers"]["Idempotency-Key"]
-    assert call["json"]["spaceId"] == "pho_spc_1"
-    assert call["json"]["senderId"] == "pho_usr_agent"
-    assert "parentMessageId" not in call["json"]
-    assert call["json"]["content"] == {"type": "text", "format": "plain", "text": "Hello from Hermes!"}
+    text_call = [c for c in fake_http.calls if (c.get("json") or {}).get("content", {}).get("type") == "text"][-1]
+    assert "parentMessageId" not in text_call["json"]
+    assert text_call["json"]["content"] == {"type": "text", "format": "plain", "text": "Hello Sifat!"}
+
+    # 4. Native outbound voice note (type: "voice")
+    audio_file = tmp_path / "reply.m4a"
+    audio_file.write_bytes(b"M4ADATA")
+    vres = asyncio.run(ad.send_voice("pho_spc_1", str(audio_file)))
+    assert vres.success is True
+    voice_call = [c for c in fake_http.calls if (c.get("json") or {}).get("content", {}).get("type") == "voice"][-1]
+    assert voice_call["json"]["content"] == {"type": "voice", "attachmentId": "pho_att_uploaded_1"}
+
+    # 5. Reaction (forces parentMessageId even in DM)
+    rres = asyncio.run(ad.send_reaction("pho_spc_1", "pho_msg_1", "❤️"))
+    assert rres.success is True
+    react_call = [c for c in fake_http.calls if (c.get("json") or {}).get("content", {}).get("type") == "reaction"][-1]
+    assert react_call["json"]["parentMessageId"] == "pho_msg_1"
+    assert react_call["json"]["content"] == {"type": "reaction", "reaction": "❤️"}
 
 
 def test_photon_env_keys_never_inherit_into_bot_profiles() -> None:

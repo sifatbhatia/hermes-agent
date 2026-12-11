@@ -1,18 +1,22 @@
-"""Photon 2.0 (Beta) native Python platform adapter (REST + Socket.IO, zero Node sidecar).
+"""Photon 2.0 (Beta) native Python platform adapter (REST v1 + Socket.IO, zero Node sidecar).
 
-Targets `https://api.photon.codes/v1` with Bearer `pho_sk_...` / `pho_ask_...` keys and
-`Photon-Version: 2026-07-01`. Activated automatically by `plugins.platforms.photon.adapter`
-when `PHOTON_PROJECT_ID` starts with `pho_prj_` or `PHOTON_API_KEY` is set.
+Implements the full Photon 2.0 OpenAPI contract (`https://api.photon.codes/v1`,
+`Photon-Version: 2026-07-01`) with Bearer `pho_sk_...` / `pho_ask_...` authentication.
+Activated automatically by `plugins.platforms.photon.adapter` when `PHOTON_PROJECT_ID`
+starts with `pho_prj_` or `PHOTON_API_KEY` starts with `pho_sk_` / `pho_ask_`.
 
-Features:
-- Real-time Socket.IO event stream (`/v1/projects/{id}/events/ws`) with durable atomic cursor
-  checkpointing (`<hermes_home>/runtime/photon_v2_cursor.json`) and event deduplication
-- Inbound text, attachments, voice notes (downloaded via `/attachments/{attId}/content` into
-  Hermes's media cache for native vision & Whisper STT), threaded replies, and reactions
-- Outbound text (markdown stripped cleanly with link preservation), images, video, audio,
-  documents (`multipart/related` upload to `/attachments`), typing indicators, and read receipts
-- Persistent `spaceId -> senderId` map so replies, cron deliveries, and standalone `hermes send`
-  survive gateway restarts
+Supported iMessage features (top to bottom):
+- Inbound & outbound text (flat main-thread replies in 1:1 DMs; threaded `parentMessageId` in groups)
+- Live typing indicators via `SendTypingContent` (`{"type": "typing", "active": true|false}`)
+- Conversation read receipts via `POST /v1/projects/{id}/spaces/{spaceId}/read?actorId=...`
+- Inbound & outbound attachments (photos, videos, documents, stickers) via `multipart/related`
+  `/attachments` upload and `/attachments/{attId}/content` download into Hermes media cache
+- Native iMessage voice notes via `SendVoiceContent` (`{"type": "voice", "attachmentId": ...}`)
+- Mixed `group` messages (text + multiple media parts in one bubble)
+- Swipe-to-reply context resolution (`GET /messages/{parentMessageId}` -> `reply_to_text`)
+- Reactions (`SendReactionContent`), polls (`SendPollContent` with clean text fallback),
+  profile sharing (`SendProfileContent`), and idempotent retries on 408/429/502/503/504
+- Durable atomic Socket.IO cursor (`runtime/photon_v2_cursor.json`) & space-sender persistence
 """
 from __future__ import annotations
 
@@ -21,10 +25,10 @@ import contextlib
 import json
 import logging
 import mimetypes
-import os
 import re
 import time
 import uuid
+from collections import OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -73,13 +77,15 @@ PHOTON_V2_API_VERSION = "2026-07-01"
 _MAX_MESSAGE_LENGTH = 8000
 _DEDUP_MAX_SIZE = 4000
 _DEDUP_WINDOW_SECONDS = 48 * 3600
-_TYPING_COOLDOWN_SECONDS = 5.0
+_TYPING_COOLDOWN_SECONDS = 4.5
+_RETRYABLE_STATUSES = frozenset({408, 429, 502, 503, 504})
 _DEFAULT_MENTION_PATTERNS = [r"(?<![\w@])@?hermes\s+agent\b[,:\-]?", r"(?<![\w@])@?hermes\b[,:\-]?"]
 _IMAGE_EXT_BY_MIME = {
     "image/jpeg": ".jpg",
     "image/png": ".png",
     "image/gif": ".gif",
     "image/webp": ".webp",
+    "image/heic": ".heic",
 }
 _AUDIO_EXT_BY_MIME = {
     "audio/mp4": ".m4a",
@@ -90,12 +96,17 @@ _AUDIO_EXT_BY_MIME = {
     "audio/aac": ".aac",
     "audio/caf": ".caf",
 }
+_CD_FILENAME_RE = re.compile(r'filename\*?=(?:UTF-8\'\')?"?([^";\r\n]+)"?', re.IGNORECASE)
 
 
 def is_photon_v2(project_id: Optional[str] = None, api_key: Optional[str] = None) -> bool:
     """True when credentials select Photon 2.0 Beta (`pho_prj_...` or `pho_sk_`/`pho_ask_`)."""
     pid = (project_id if project_id is not None else _get_scoped_secret("PHOTON_PROJECT_ID")) or ""
-    key = (api_key if api_key is not None else (_get_scoped_secret("PHOTON_API_KEY") or _get_scoped_secret("PHOTON_API_TOKEN"))) or ""
+    key = (
+        api_key
+        if api_key is not None
+        else (_get_scoped_secret("PHOTON_API_KEY") or _get_scoped_secret("PHOTON_API_TOKEN"))
+    ) or ""
     return pid.strip().startswith("pho_prj_") or key.strip().startswith(("pho_sk_", "pho_ask_"))
 
 
@@ -152,27 +163,32 @@ def _save_cursor(seq: int) -> None:
     atomic_json_write(p, {"seq": int(seq), "saved_at": time.time()})
 
 
-def _load_space_senders() -> dict[str, str]:
+def _load_space_meta() -> tuple[dict[str, str], dict[str, str]]:
+    """Load persisted ``(space_id -> sender_id, space_id -> kind)`` (backwards-compatible with flat format)."""
     p = _space_senders_path()
     if not p.is_file():
-        return {}
+        return {}, {}
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
-        if isinstance(data, dict):
-            return {str(k): str(v) for k, v in data.items() if isinstance(k, str) and isinstance(v, str)}
+        if not isinstance(data, dict):
+            return {}, {}
+        if "senders" in data and isinstance(data["senders"], dict):
+            senders = {str(k): str(v) for k, v in data["senders"].items() if isinstance(k, str) and isinstance(v, str)}
+            kinds = {str(k): str(v) for k, v in (data.get("kinds") or {}).items() if isinstance(k, str) and isinstance(v, str)}
+            return senders, kinds
+        return {str(k): str(v) for k, v in data.items() if isinstance(k, str) and isinstance(v, str)}, {}
     except Exception:
-        pass
-    return {}
+        return {}, {}
 
 
-def _save_space_senders(mapping: dict[str, str]) -> None:
+def _save_space_meta(senders: dict[str, str], kinds: dict[str, str]) -> None:
     p = _space_senders_path()
     p.parent.mkdir(parents=True, exist_ok=True)
-    # Keep bounded to the most recent 2048 spaces.
-    if len(mapping) > 2048:
-        keys = list(mapping.keys())[-2048:]
-        mapping = {k: mapping[k] for k in keys}
-    atomic_json_write(p, mapping)
+    if len(senders) > 2048:
+        keep = list(senders.keys())[-2048:]
+        senders = {k: senders[k] for k in keep}
+        kinds = {k: kinds[k] for k in keep if k in kinds}
+    atomic_json_write(p, {"senders": senders, "kinds": kinds})
 
 
 def _normalize_handle(handle: str) -> str:
@@ -216,6 +232,13 @@ def _build_multipart_related(
     return body, f"multipart/related; boundary={boundary}"
 
 
+def _filename_from_disposition(header_val: Optional[str]) -> str:
+    if not header_val:
+        return ""
+    m = _CD_FILENAME_RE.search(header_val)
+    return Path(m.group(1).strip()).name if m else ""
+
+
 def _cache_downloaded_attachment(raw: bytes, *, mime: str, name: str, is_voice: bool = False) -> Optional[str]:
     low = (mime or "application/octet-stream").lower().split(";")[0].strip()
     suffix = Path(name).suffix if name else ""
@@ -242,19 +265,29 @@ def _parse_iso_ts(raw: Any) -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _format_api_error(resp: Any) -> str:
+def _api_error_info(resp: Any) -> tuple[str, str]:
+    """Return ``(problem_code, human_summary)`` from a Photon RFC 9457 error response."""
     req_id = getattr(resp, "headers", {}).get("x-request-id") or ""
+    code = ""
     detail = ""
     with contextlib.suppress(Exception):
         data = resp.json()
         if isinstance(data, dict):
-            code = data.get("code") or ""
-            msg = data.get("detail") or data.get("title") or data.get("message") or ""
+            code = str(data.get("code") or "")
+            msg = str(data.get("detail") or data.get("title") or data.get("message") or "")
             detail = f"{code}: {msg}".strip(": ")
     if not detail:
         detail = (getattr(resp, "text", "") or "")[:300]
     suffix = f" (requestId={req_id})" if req_id else ""
-    return f"HTTP {getattr(resp, 'status_code', '?')} {detail}{suffix}".strip()
+    return code, f"HTTP {getattr(resp, 'status_code', '?')} {detail}{suffix}".strip()
+
+
+def _retry_delay_seconds(resp: Any, attempt: int) -> float:
+    raw = getattr(resp, "headers", {}).get("retry-after")
+    if raw:
+        with contextlib.suppress(ValueError):
+            return max(0.25, min(60.0, float(raw)))
+    return min(8.0, 0.5 * (2 ** attempt))
 
 
 class PhotonV2Adapter(BasePlatformAdapter):
@@ -284,10 +317,11 @@ class PhotonV2Adapter(BasePlatformAdapter):
             log_prefix="[photon-v2]",
         )
         self._dedup = MessageDeduplicator(max_size=_DEDUP_MAX_SIZE, ttl_seconds=_DEDUP_WINDOW_SECONDS)
-        self._space_senders: dict[str, str] = _load_space_senders()
-        self._space_kinds: dict[str, str] = {}
+        self._space_senders, self._space_kinds = _load_space_meta()
         self._last_typing_at: dict[str, float] = {}
-        self._sent_message_ids: set[str] = set()
+        self._typing_active: set[str] = set()
+        self._sent_message_ids: OrderedDict[str, None] = OrderedDict()
+        self._message_text_cache: OrderedDict[str, str] = OrderedDict()
         self._http: Optional[httpx.AsyncClient] = None
         self._sio: Any = None
         self._deliveries: asyncio.Queue[tuple[dict[str, Any], int]] = asyncio.Queue(maxsize=128)
@@ -315,6 +349,75 @@ class PhotonV2Adapter(BasePlatformAdapter):
             self._http = httpx.AsyncClient(timeout=30.0)
         return self._http
 
+    async def _request_with_retry(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: Optional[dict[str, Any]] = None,
+        json_body: Optional[dict[str, Any]] = None,
+        content: Optional[bytes] = None,
+        idempotency_key: Optional[str] = None,
+        content_type: Optional[str] = None,
+        max_attempts: int = 3,
+    ) -> Any:
+        """Issue an HTTP call with Photon-compliant retries (GET or idempotent writes only)."""
+        client = await self._ensure_http()
+        url = self._api_url(path)
+        headers = self._headers(idempotency_key=idempotency_key, content_type=content_type)
+        can_retry = method.upper() == "GET" or bool(idempotency_key)
+        attempts = max_attempts if can_retry else 1
+        last_resp = None
+        for attempt in range(attempts):
+            kwargs: dict[str, Any] = {"headers": headers}
+            if params is not None:
+                kwargs["params"] = params
+            if json_body is not None:
+                kwargs["json"] = json_body
+            if content is not None:
+                kwargs["content"] = content
+            if method.upper() == "GET":
+                resp = await client.get(url, follow_redirects=True, **kwargs)
+            elif method.upper() == "POST":
+                resp = await client.post(url, **kwargs)
+            elif method.upper() == "DELETE":
+                resp = await client.delete(url, **kwargs)
+            else:
+                resp = await client.request(method, url, **kwargs)
+            last_resp = resp
+            if resp.status_code not in _RETRYABLE_STATUSES or attempt == attempts - 1:
+                return resp
+            await asyncio.sleep(_retry_delay_seconds(resp, attempt))
+        return last_resp
+
+    def _cache_msg_text(self, msg_id: str, text: str) -> None:
+        if not msg_id or not text:
+            return
+        self._message_text_cache[msg_id] = text[:1000]
+        self._message_text_cache.move_to_end(msg_id)
+        while len(self._message_text_cache) > 1024:
+            self._message_text_cache.popitem(last=False)
+
+    def _remember_sent_id(self, msg_id: str) -> None:
+        if not msg_id:
+            return
+        self._sent_message_ids[msg_id] = None
+        self._sent_message_ids.move_to_end(msg_id)
+        while len(self._sent_message_ids) > 2000:
+            self._sent_message_ids.popitem(last=False)
+
+    def _remember_space(self, space_id: str, sender_id: str, kind: Optional[str] = None) -> None:
+        changed = False
+        if space_id and sender_id and self._space_senders.get(space_id) != sender_id:
+            self._space_senders[space_id] = sender_id
+            changed = True
+        if space_id and kind and self._space_kinds.get(space_id) != kind:
+            self._space_kinds[space_id] = kind
+            changed = True
+        if changed:
+            with contextlib.suppress(OSError):
+                _save_space_meta(self._space_senders, self._space_kinds)
+
     async def connect(self, *, is_reconnect: bool = False) -> bool:
         if not (self._project_id and self._api_key):
             logger.error("[photon-v2] Missing PHOTON_PROJECT_ID or PHOTON_API_KEY")
@@ -322,12 +425,11 @@ class PhotonV2Adapter(BasePlatformAdapter):
         if not check_v2_requirements():
             return False
 
-        client = await self._ensure_http()
-        # 1. Verify project credentials upfront via GET /v1/projects/{projectId}
         try:
-            resp = await client.get(self._api_url(f"/projects/{self._project_id}"), headers=self._headers())
+            resp = await self._request_with_retry("GET", f"/projects/{self._project_id}")
             if resp.status_code >= 400:
-                logger.error("[photon-v2] Project auth check failed: %s", _format_api_error(resp))
+                _, summary = _api_error_info(resp)
+                logger.error("[photon-v2] Project auth check failed: %s", summary)
                 return False
             proj = resp.json() or {}
             logger.info("[photon-v2] Authenticated to project %r (%s)", proj.get("name"), self._project_id)
@@ -335,11 +437,9 @@ class PhotonV2Adapter(BasePlatformAdapter):
             logger.error("[photon-v2] Project connectivity check failed: %s", exc)
             return False
 
-        # Warn if saved cursor is older than 7-day replay window
         if self._cursor > 0 and self._cursor_saved_at > 0 and (time.time() - self._cursor_saved_at) > 7 * 86400:
-            logger.warning("[photon-v2] Saved cursor %d is older than 7 days; older events may no longer be replayable", self._cursor)
+            logger.warning("[photon-v2] Saved cursor %d is older than 7 days; older events may not replay", self._cursor)
 
-        # 2. Connect Socket.IO event stream
         sio = socketio.AsyncClient(reconnection=True, reconnection_delay=2, reconnection_delay_max=30, logger=False)
         self._sio = sio
         sub_ack = asyncio.Event()
@@ -463,54 +563,96 @@ class PhotonV2Adapter(BasePlatformAdapter):
                 with contextlib.suppress(OSError):
                     _save_cursor(seq)
 
-    def _remember_space_sender(self, space_id: str, sender_id: str) -> None:
-        if not space_id or not sender_id:
-            return
-        if self._space_senders.get(space_id) == sender_id:
-            return
-        self._space_senders[space_id] = sender_id
-        with contextlib.suppress(OSError):
-            _save_space_senders(self._space_senders)
+    async def _fetch_attachment_meta(self, attachment_id: str) -> tuple[str, str]:
+        """Return ``(filename, content_type)`` from `GET /attachments/{id}` (best-effort)."""
+        try:
+            resp = await self._request_with_retry("GET", f"/projects/{self._project_id}/attachments/{attachment_id}")
+            if resp.status_code == 200:
+                meta = resp.json() or {}
+                fname = str(meta.get("filename") or meta.get("name") or "").strip()
+                ctype = str(meta.get("contentType") or meta.get("mimeType") or "").strip()
+                return fname, ctype
+        except Exception:
+            pass
+        return "", ""
 
-    async def _download_attachment(self, attachment_id: str, *, filename: str = "", mime: str = "", is_voice: bool = False) -> Optional[str]:
-        client = await self._ensure_http()
-        url = self._api_url(f"/projects/{self._project_id}/attachments/{attachment_id}/content")
-        for attempt in range(3):
+    async def _download_attachment(
+        self,
+        attachment_id: str,
+        *,
+        filename: str = "",
+        mime: str = "",
+        is_voice: bool = False,
+    ) -> tuple[Optional[str], str, str]:
+        """Download attachment bytes into Hermes media cache. Returns ``(cached_path, mime, filename)``."""
+        if not filename or not mime:
+            meta_name, meta_mime = await self._fetch_attachment_meta(attachment_id)
+            filename = filename or meta_name
+            mime = mime or meta_mime
+
+        for attempt in range(4):
             try:
-                resp = await client.get(url, headers=self._headers(), follow_redirects=True)
+                resp = await self._request_with_retry(
+                    "GET",
+                    f"/projects/{self._project_id}/attachments/{attachment_id}/content",
+                    max_attempts=1,
+                )
                 if resp.status_code == 200 and resp.content:
-                    ctype = resp.headers.get("content-type") or mime or "application/octet-stream"
-                    return _cache_downloaded_attachment(resp.content, mime=ctype, name=filename, is_voice=is_voice)
-                if resp.status_code in (202, 409, 425, 503) and attempt < 2:
-                    retry_after = float(resp.headers.get("retry-after") or 3.0)
-                    await asyncio.sleep(min(retry_after, 6.0))
+                    ctype = (resp.headers.get("content-type") or mime or "application/octet-stream").split(";")[0].strip()
+                    fname = filename or _filename_from_disposition(resp.headers.get("content-disposition")) or f"attachment-{attachment_id[-8:]}"
+                    cached = _cache_downloaded_attachment(resp.content, mime=ctype, name=fname, is_voice=is_voice)
+                    return cached, ctype, fname
+                code, summary = _api_error_info(resp)
+                if (resp.status_code in (202, 409, 425, 503) or code == "ATTACHMENT_NOT_READY") and attempt < 3:
+                    await asyncio.sleep(_retry_delay_seconds(resp, attempt))
                     continue
-                logger.warning("[photon-v2] Attachment download %s failed: %s", attachment_id, _format_api_error(resp))
-                return None
+                logger.warning("[photon-v2] Attachment download %s failed: %s", attachment_id, summary)
+                return None, mime or "application/octet-stream", filename
             except Exception as exc:
                 logger.warning("[photon-v2] Attachment download %s error: %s", attachment_id, exc)
-                return None
+                return None, mime or "application/octet-stream", filename
+        return None, mime or "application/octet-stream", filename
+
+    async def _fetch_reply_context(self, parent_message_id: str) -> Optional[str]:
+        if not parent_message_id:
+            return None
+        cached = self._message_text_cache.get(parent_message_id)
+        if cached:
+            return cached
+        try:
+            resp = await self._request_with_retry("GET", f"/projects/{self._project_id}/messages/{parent_message_id}")
+            if resp.status_code == 200:
+                msg = resp.json() or {}
+                content = msg.get("content") if isinstance(msg.get("content"), dict) else {}
+                txt = str(content.get("text") or "").strip()
+                if txt:
+                    self._cache_msg_text(parent_message_id, txt)
+                    return txt
+        except Exception:
+            pass
         return None
 
-    async def _mark_space_read(self, space_id: str, sender_id: str, message_id: str) -> None:
+    async def _mark_space_read(self, space_id: str, actor_id: str, message_id: str) -> None:
+        """OpenAPI-exact `POST /v1/projects/{id}/spaces/{spaceId}/read?actorId=...` (no body)."""
         if not self._read_receipts or not space_id:
             return
         try:
-            client = await self._ensure_http()
-            body = {"senderId": sender_id} if sender_id else {}
-            await client.post(
-                self._api_url(f"/projects/{self._project_id}/spaces/{space_id}/read"),
-                headers=self._headers(idempotency_key=f"read:{message_id}"),
-                json=body,
+            params = {"actorId": actor_id} if actor_id else None
+            resp = await self._request_with_retry(
+                "POST",
+                f"/projects/{self._project_id}/spaces/{space_id}/read",
+                params=params,
+                idempotency_key=f"read:{message_id}",
+                max_attempts=2,
             )
+            if resp.status_code >= 400:
+                _, summary = _api_error_info(resp)
+                logger.debug("[photon-v2] markSpaceRead ignored for %s: %s", space_id, summary)
         except Exception as exc:
-            logger.debug("[photon-v2] markSpaceRead ignored for %s: %s", space_id, exc)
+            logger.debug("[photon-v2] markSpaceRead error for %s: %s", space_id, exc)
 
     def _sender_allowed(self, handle: str) -> bool:
-        if self._allow_all_users:
-            return True
-        if not self._allowed_handles:
-            # Shared lines already restrict senders on Photon's side; if no local allowlist is set, allow.
+        if self._allow_all_users or not self._allowed_handles:
             return True
         return _normalize_handle(handle) in self._allowed_handles
 
@@ -519,30 +661,39 @@ class PhotonV2Adapter(BasePlatformAdapter):
         if not isinstance(content, dict):
             return "", [], [], MessageType.TEXT
         ctype = str(content.get("type") or "").lower()
+
         if ctype == "text":
             return str(content.get("text") or ""), [], [], MessageType.TEXT
-        if ctype in ("attachment", "image", "video", "audio", "voice", "file"):
-            att = content.get("attachment") if isinstance(content.get("attachment"), dict) else content
-            att_id = str(att.get("attachmentId") or att.get("id") or "").strip()
-            mime = str(att.get("contentType") or att.get("mimeType") or "application/octet-stream")
-            fname = str(att.get("filename") or att.get("name") or f"attachment-{att_id[:8]}")
-            caption = str(content.get("caption") or content.get("text") or "").strip()
-            is_voice = ctype == "voice" or bool(att.get("isVoice") or content.get("isVoice"))
+
+        if ctype == "message.update":
+            inner = content.get("content")
+            if isinstance(inner, dict):
+                return await self._extract_content(inner)
+            return "", [], [], MessageType.TEXT
+
+        if ctype in ("attachment", "voice", "sticker"):
+            att_id = str(content.get("attachmentId") or "").strip()
+            meta = content.get("metadata") if isinstance(content.get("metadata"), dict) else {}
+            caption_raw = meta.get("caption")
+            caption = str(caption_raw.get("text") if isinstance(caption_raw, dict) else (caption_raw or "")).strip()
+            is_voice = ctype == "voice"
             if att_id:
-                cached = await self._download_attachment(att_id, filename=fname, mime=mime, is_voice=is_voice)
+                cached, mime, fname = await self._download_attachment(att_id, is_voice=is_voice)
                 if cached:
                     mtype = MessageType.VOICE if is_voice else (
-                        MessageType.PHOTO if mime.startswith("image/") else (
+                        MessageType.PHOTO if (ctype == "sticker" or mime.startswith("image/")) else (
                             MessageType.AUDIO if mime.startswith("audio/") else (
                                 MessageType.VIDEO if mime.startswith("video/") else MessageType.DOCUMENT
                             )
                         )
                     )
                     return caption, [cached], [mime], mtype
-            fallback = caption or f"[Photon attachment received: {fname}]"
-            return fallback, [], [], MessageType.TEXT
+                fallback = caption or (f"[Photon voice note received: {fname or att_id}]" if is_voice else f"[Photon attachment received: {fname or att_id}]")
+                return fallback, [], [], MessageType.TEXT
+            return caption, [], [], MessageType.TEXT
+
         if ctype == "group":
-            parts = content.get("parts") or content.get("items") or content.get("contents") or []
+            parts = content.get("parts") or []
             texts: list[str] = []
             urls: list[str] = []
             mimes: list[str] = []
@@ -556,14 +707,15 @@ class PhotonV2Adapter(BasePlatformAdapter):
                 if pmt != MessageType.TEXT and mtype == MessageType.TEXT:
                     mtype = pmt
             return "\n".join(texts), urls, mimes, mtype
+
         if ctype == "reaction":
-            emoji = str(content.get("reaction") or content.get("emoji") or "").strip()
+            emoji = str(content.get("reaction") or "").strip()
             return (f"reaction:added:{emoji}" if emoji else ""), [], [], MessageType.TEXT
+
         return "", [], [], MessageType.TEXT
 
     async def _handle_event(self, event: dict[str, Any]) -> None:
-        ev_type = str(event.get("type") or "")
-        if ev_type != "message.received":
+        if str(event.get("type") or "") != "message.received":
             return
         data = event.get("data") if isinstance(event.get("data"), dict) else {}
         msg = data.get("object") if isinstance(data.get("object"), dict) else data
@@ -571,11 +723,8 @@ class PhotonV2Adapter(BasePlatformAdapter):
             return
 
         msg_id = str(msg.get("id") or event.get("id") or "")
-        if msg_id and self._dedup.is_duplicate(msg_id):
+        if msg_id and (self._dedup.is_duplicate(msg_id) or msg_id in self._sent_message_ids):
             return
-        if msg_id and msg_id in self._sent_message_ids:
-            return
-
         if msg.get("status") not in (None, "received"):
             return
 
@@ -584,9 +733,7 @@ class PhotonV2Adapter(BasePlatformAdapter):
         space = msg.get("space") if isinstance(msg.get("space"), dict) else {}
 
         # Only answer human messages addressed to our agent line (never echo self or other agents).
-        if sent_by.get("kind") != "human":
-            return
-        if received_by.get("kind") != "agent":
+        if sent_by.get("kind") != "human" or received_by.get("kind") != "agent":
             return
         if sent_by.get("id") and sent_by.get("id") == received_by.get("id"):
             return
@@ -602,24 +749,33 @@ class PhotonV2Adapter(BasePlatformAdapter):
 
         space_id = str(space.get("id") or "")
         agent_user_id = str(received_by.get("id") or "")
+        space_kind = str(space.get("kind") or "direct").lower()
         if not space_id or not agent_user_id:
             return
-        self._remember_space_sender(space_id, agent_user_id)
+        self._remember_space(space_id, agent_user_id, space_kind)
 
         content = msg.get("content")
+        # Ignore non-turn control content (typing, read receipts, deletions)
+        ctype = str(content.get("type") or "").lower() if isinstance(content, dict) else ""
+        if ctype in ("typing", "message.read", "message.delete"):
+            return
+
         text, media_urls, media_types, mtype = await self._extract_content(content)
         if not text.strip() and not media_urls:
             return
+        if msg_id and text.strip():
+            self._cache_msg_text(msg_id, text.strip())
 
-        space_kind = str(space.get("kind") or "direct").lower()
-        self._space_kinds[space_id] = space_kind
         chat_type = "group" if space_kind == "group" else "dm"
-        if chat_type == "group" and self._require_mention:
+        if chat_type == "group" and self._require_mention and ctype != "reaction":
             if not any(pat.search(text or "") for pat in self._mention_patterns):
                 return
 
-        # Mark read asynchronously so the sender sees "Read" promptly.
         asyncio.create_task(self._mark_space_read(space_id, agent_user_id, msg_id or uuid.uuid4().hex))
+
+        parent_id = msg.get("parentMessageId")
+        reply_to_id = str(parent_id) if isinstance(parent_id, str) and parent_id else None
+        reply_to_text = await self._fetch_reply_context(reply_to_id) if reply_to_id else None
 
         sender_name = (
             " ".join(x for x in (sent_by.get("firstName"), sent_by.get("lastName")) if isinstance(x, str) and x.strip())
@@ -633,13 +789,13 @@ class PhotonV2Adapter(BasePlatformAdapter):
             user_id=sender_handle,
             user_name=sender_name,
         )
-        parent_id = msg.get("parentMessageId")
         ev = MessageEvent(
             text=text,
             message_type=mtype,
             source=source,
             message_id=msg_id or None,
-            reply_to_message_id=str(parent_id) if isinstance(parent_id, str) and parent_id else None,
+            reply_to_message_id=reply_to_id,
+            reply_to_text=reply_to_text,
             media_urls=media_urls,
             media_types=media_types,
             raw_message=event,
@@ -647,28 +803,55 @@ class PhotonV2Adapter(BasePlatformAdapter):
         )
         await self.handle_message(ev)
 
-    async def _resolve_sender_id(self, space_id: str) -> Optional[str]:
-        sender_id = self._space_senders.get(space_id)
-        if sender_id:
-            return sender_id
-        # Fallback: ask Photon for the agent User matching PHOTON_AGENT_HANDLE (if configured).
+    async def _resolve_space_and_sender(self, target: str) -> tuple[Optional[str], Optional[str]]:
+        """Resolve ``target`` (either `pho_spc_...` or a recipient E.164/email handle) to ``(space_id, sender_id)``."""
+        if target.startswith("pho_spc_"):
+            sender_id = self._space_senders.get(target)
+            if sender_id:
+                return target, sender_id
+            if not self._agent_handle:
+                return target, None
+            uid = await self._get_or_create_user(self._agent_handle)
+            if uid:
+                self._remember_space(target, uid)
+            return target, uid
+
+        # Bare handle (dedicated-line outbound): resolve agent + recipient users, then createOrGetSpace.
         if not self._agent_handle:
-            return None
+            return None, None
+        agent_id = await self._get_or_create_user(self._agent_handle)
+        peer_id = await self._get_or_create_user(target)
+        if not (agent_id and peer_id):
+            return None, None
         try:
-            client = await self._ensure_http()
-            resp = await client.post(
-                self._api_url(f"/projects/{self._project_id}/users"),
-                headers=self._headers(),
-                json={"handle": self._agent_handle, "platform": "imessage"},
+            resp = await self._request_with_retry(
+                "POST",
+                f"/projects/{self._project_id}/spaces",
+                idempotency_key=f"space:{agent_id}:{peer_id}",
+                json_body={"platform": "imessage", "participantIds": [agent_id, peer_id]},
+            )
+            if resp.status_code < 400:
+                sp = resp.json() or {}
+                sid = str(sp.get("id") or "")
+                if sid:
+                    self._remember_space(sid, agent_id, str(sp.get("kind") or "direct"))
+                    return sid, agent_id
+        except Exception as exc:
+            logger.debug("[photon-v2] createOrGetSpace failed: %s", exc)
+        return None, None
+
+    async def _get_or_create_user(self, handle: str) -> Optional[str]:
+        try:
+            resp = await self._request_with_retry(
+                "POST",
+                f"/projects/{self._project_id}/users",
+                json_body={"handle": _normalize_handle(handle), "platform": "imessage"},
             )
             if resp.status_code < 400:
                 u = resp.json() or {}
-                uid = str(u.get("id") or "")
-                if uid:
-                    self._remember_space_sender(space_id, uid)
-                    return uid
+                return str(u.get("id") or "") or None
         except Exception as exc:
-            logger.debug("[photon-v2] Could not resolve agent senderId: %s", exc)
+            logger.debug("[photon-v2] createOrGetUser failed: %s", exc)
         return None
 
     async def _send_content(
@@ -677,38 +860,45 @@ class PhotonV2Adapter(BasePlatformAdapter):
         content: dict[str, Any],
         *,
         reply_to: Optional[str] = None,
+        force_parent: bool = False,
         idempotency_key: Optional[str] = None,
+        clear_typing: bool = True,
     ) -> SendResult:
-        sender_id = await self._resolve_sender_id(chat_id)
-        if not sender_id:
-            return SendResult(success=False, error="No Photon agent senderId known for this space yet (user must text the line first, or set PHOTON_AGENT_HANDLE).")
+        space_id, sender_id = await self._resolve_space_and_sender(chat_id)
+        if not (space_id and sender_id):
+            return SendResult(
+                success=False,
+                error="No Photon agent senderId known for this space yet (text the line first or set PHOTON_AGENT_HANDLE).",
+            )
+        if clear_typing and space_id in self._typing_active and content.get("type") != "typing":
+            self._typing_active.discard(space_id)
         body: dict[str, Any] = {
-            "spaceId": chat_id,
+            "spaceId": space_id,
             "senderId": sender_id,
             "content": content,
         }
-        # Only attach parentMessageId (inline iMessage thread reply) in group chats; in 1:1 DMs
-        # send normal flat messages in the main conversation thread.
-        if reply_to and self._space_kinds.get(chat_id) == "group":
+        # Only attach parentMessageId for reactions/deletes or group-chat replies; 1:1 DMs stay in main thread.
+        if reply_to and (force_parent or self._space_kinds.get(space_id) == "group"):
             body["parentMessageId"] = reply_to
         key = idempotency_key or f"hermes-{uuid.uuid4().hex}"
         try:
-            client = await self._ensure_http()
-            resp = await client.post(
-                self._api_url(f"/projects/{self._project_id}/messages"),
-                headers=self._headers(idempotency_key=key),
-                json=body,
+            resp = await self._request_with_retry(
+                "POST",
+                f"/projects/{self._project_id}/messages",
+                idempotency_key=key,
+                json_body=body,
             )
             if resp.status_code >= 400:
-                err = _format_api_error(resp)
-                logger.warning("[photon-v2] sendMessage failed: %s", err)
-                return SendResult(success=False, error=err)
+                code, summary = _api_error_info(resp)
+                if content.get("type") != "typing":
+                    logger.warning("[photon-v2] sendMessage (%s) failed: %s", content.get("type"), summary)
+                return SendResult(success=False, error=summary, raw_response={"code": code})
             data = resp.json() or {}
             mid = str(data.get("id") or "")
             if mid:
-                self._sent_message_ids.add(mid)
-                if len(self._sent_message_ids) > 2000:
-                    self._sent_message_ids = set(list(self._sent_message_ids)[-1000:])
+                self._remember_sent_id(mid)
+                if content.get("type") == "text" and isinstance(content.get("text"), str):
+                    self._cache_msg_text(mid, content["text"])
             return SendResult(success=True, message_id=mid or None)
         except Exception as exc:
             logger.warning("[photon-v2] sendMessage exception: %s", exc)
@@ -736,79 +926,158 @@ class PhotonV2Adapter(BasePlatformAdapter):
                 return last
         return last
 
+    async def _upload_attachment(self, file_path: str) -> tuple[Optional[str], Optional[str]]:
+        """Upload a local file via `multipart/related` `POST /v1/projects/{id}/attachments`."""
+        path = Path(file_path)
+        if not path.is_file():
+            return None, f"File not found: {file_path}"
+        raw = path.read_bytes()
+        mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        body, ctype = _build_multipart_related(raw, content_type=mime, filename=path.name)
+        try:
+            resp = await self._request_with_retry(
+                "POST",
+                f"/projects/{self._project_id}/attachments",
+                idempotency_key=f"att-{uuid.uuid4().hex}",
+                content_type=ctype,
+                content=body,
+            )
+            if resp.status_code >= 400:
+                _, summary = _api_error_info(resp)
+                return None, summary
+            att = resp.json() or {}
+            att_id = str(att.get("id") or att.get("attachmentId") or "")
+            if not att_id:
+                return None, "Photon uploadAttachment returned no attachment id"
+            return att_id, None
+        except Exception as exc:
+            return None, str(exc)
+
     async def _upload_and_send_file(
         self,
         chat_id: str,
         file_path: str,
         *,
+        content_type_tag: str = "attachment",
         caption: Optional[str] = None,
         reply_to: Optional[str] = None,
     ) -> SendResult:
-        path = Path(file_path)
-        if not path.is_file():
-            return SendResult(success=False, error=f"File not found: {file_path}")
-        raw = path.read_bytes()
-        mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-        body, ctype = _build_multipart_related(raw, content_type=mime, filename=path.name)
-        try:
-            client = await self._ensure_http()
-            resp = await client.post(
-                self._api_url(f"/projects/{self._project_id}/attachments"),
-                headers=self._headers(idempotency_key=f"att-{uuid.uuid4().hex}", content_type=ctype),
-                content=body,
+        att_id, err = await self._upload_attachment(file_path)
+        if err or not att_id:
+            return SendResult(success=False, error=err or "attachment upload failed")
+        res = await self._send_content(
+            chat_id,
+            {"type": content_type_tag, "attachmentId": att_id},
+            reply_to=reply_to,
+        )
+        # If native voice/sticker bubble isn't supported for this format, gracefully fall back to attachment.
+        if not res.success and content_type_tag != "attachment":
+            res = await self._send_content(
+                chat_id,
+                {"type": "attachment", "attachmentId": att_id},
+                reply_to=reply_to,
             )
-            if resp.status_code >= 400:
-                return SendResult(success=False, error=_format_api_error(resp))
-            att = resp.json() or {}
-            att_id = str(att.get("id") or att.get("attachmentId") or "")
-            if not att_id:
-                return SendResult(success=False, error="Photon uploadAttachment returned no attachment id")
-        except Exception as exc:
-            return SendResult(success=False, error=str(exc))
-
-        res = await self._send_content(chat_id, {"type": "attachment", "attachmentId": att_id}, reply_to=reply_to)
         if res.success and caption and caption.strip():
             await self.send(chat_id, caption)
         return res
 
     async def send_image_file(self, chat_id: str, image_path: str, caption: Optional[str] = None, reply_to: Optional[str] = None, **kwargs) -> SendResult:
-        return await self._upload_and_send_file(chat_id, image_path, caption=caption, reply_to=reply_to)
+        return await self._upload_and_send_file(chat_id, image_path, content_type_tag="attachment", caption=caption, reply_to=reply_to)
 
     async def send_image(self, chat_id: str, image_url: str, caption: Optional[str] = None, reply_to: Optional[str] = None, **kwargs) -> SendResult:
         if Path(image_url).is_file():
-            return await self._upload_and_send_file(chat_id, image_url, caption=caption, reply_to=reply_to)
+            return await self._upload_and_send_file(chat_id, image_url, content_type_tag="attachment", caption=caption, reply_to=reply_to)
         text = f"{caption}\n{image_url}".strip() if caption else image_url
         return await self.send(chat_id, text, reply_to=reply_to)
 
-    async def send_document(self, chat_id: str, file_path: str, caption: Optional[str] = None, reply_to: Optional[str] = None, **kwargs) -> SendResult:
-        return await self._upload_and_send_file(chat_id, file_path, caption=caption, reply_to=reply_to)
-
     async def send_voice(self, chat_id: str, audio_path: str, caption: Optional[str] = None, reply_to: Optional[str] = None, **kwargs) -> SendResult:
-        return await self._upload_and_send_file(chat_id, audio_path, caption=caption, reply_to=reply_to)
+        return await self._upload_and_send_file(chat_id, audio_path, content_type_tag="voice", caption=caption, reply_to=reply_to)
 
     async def send_video(self, chat_id: str, video_path: str, caption: Optional[str] = None, reply_to: Optional[str] = None, **kwargs) -> SendResult:
-        return await self._upload_and_send_file(chat_id, video_path, caption=caption, reply_to=reply_to)
+        return await self._upload_and_send_file(chat_id, video_path, content_type_tag="attachment", caption=caption, reply_to=reply_to)
+
+    async def send_document(self, chat_id: str, file_path: str, caption: Optional[str] = None, reply_to: Optional[str] = None, **kwargs) -> SendResult:
+        return await self._upload_and_send_file(chat_id, file_path, content_type_tag="attachment", caption=caption, reply_to=reply_to)
+
+    async def send_sticker(self, chat_id: str, sticker_path: str, reply_to: Optional[str] = None) -> SendResult:
+        return await self._upload_and_send_file(chat_id, sticker_path, content_type_tag="sticker", reply_to=reply_to)
 
     async def send_typing(self, chat_id: str, metadata: Optional[dict[str, Any]] = None) -> None:
+        """Send OpenAPI-exact `SendTypingContent` (`{"type": "typing", "active": true}`) via `sendMessage`."""
         now = time.monotonic()
         if now - self._last_typing_at.get(chat_id, 0.0) < _TYPING_COOLDOWN_SECONDS:
             return
         self._last_typing_at[chat_id] = now
-        sender_id = self._space_senders.get(chat_id)
-        if not sender_id:
+        self._typing_active.add(chat_id)
+        await self._send_content(
+            chat_id,
+            {"type": "typing", "active": True},
+            clear_typing=False,
+        )
+
+    async def stop_typing(self, chat_id: str) -> None:
+        """Explicitly clear the iMessage typing indicator (`{"type": "typing", "active": false}`)."""
+        if chat_id not in self._typing_active:
             return
-        try:
-            client = await self._ensure_http()
-            await client.post(
-                self._api_url(f"/projects/{self._project_id}/spaces/{chat_id}/typing"),
-                headers=self._headers(),
-                json={"senderId": sender_id, "typing": True},
+        self._typing_active.discard(chat_id)
+        await self._send_content(
+            chat_id,
+            {"type": "typing", "active": False},
+            clear_typing=False,
+        )
+
+    async def send_reaction(self, chat_id: str, message_id: str, emoji: str) -> SendResult:
+        """Send a reaction via `SendReactionContent` (`parentMessageId` required; gracefully reports unsupported on Beta)."""
+        if not (message_id and emoji):
+            return SendResult(success=False, error="message_id and emoji are required")
+        return await self._send_content(
+            chat_id,
+            {"type": "reaction", "reaction": emoji.strip()},
+            reply_to=message_id,
+            force_parent=True,
+        )
+
+    async def send_profile_share(self, chat_id: str) -> SendResult:
+        """Share the agent's iMessage contact profile (`SendProfileContent`)."""
+        return await self._send_content(chat_id, {"type": "profile"})
+
+    async def send_clarify(
+        self,
+        chat_id: str,
+        question: str,
+        choices: Optional[list[str]],
+        clarify_id: str,
+        metadata: Optional[dict[str, Any]] = None,
+    ) -> SendResult:
+        """Try native `SendPollContent` when choices are given; fall back cleanly to numbered iMessage text."""
+        clean_choices = [str(c).strip() for c in (choices or []) if str(c).strip()]
+        if clean_choices:
+            poll_res = await self._send_content(
+                chat_id,
+                {
+                    "type": "poll",
+                    "question": question.strip() or "Choose an option",
+                    "options": [{"id": f"opt_{i}", "text": c} for i, c in enumerate(clean_choices, 1)],
+                },
             )
-        except Exception:
-            pass
+            if poll_res.success:
+                return poll_res
+        lines = [question.strip()]
+        for i, c in enumerate(clean_choices, 1):
+            lines.append(f"{i}. {c}")
+        return await self.send(chat_id, "\n".join(lines))
 
     async def get_chat_info(self, chat_id: str) -> dict[str, Any]:
-        return {"name": chat_id, "type": "dm"}
+        if chat_id.startswith("pho_spc_"):
+            try:
+                resp = await self._request_with_retry("GET", f"/projects/{self._project_id}/spaces/{chat_id}")
+                if resp.status_code == 200:
+                    sp = resp.json() or {}
+                    kind = str(sp.get("kind") or "direct").lower()
+                    return {"name": str(sp.get("name") or chat_id), "type": "group" if kind == "group" else "dm"}
+            except Exception:
+                pass
+        return {"name": chat_id, "type": "group" if self._space_kinds.get(chat_id) == "group" else "dm"}
 
 
 async def standalone_send_v2(
@@ -818,7 +1087,7 @@ async def standalone_send_v2(
     *,
     media_files: Optional[list[str]] = None,
 ) -> dict[str, Any]:
-    """Out-of-process Photon 2.0 send for cron & `hermes send` (no sidecar required!)."""
+    """Out-of-process Photon 2.0 send for cron & `hermes send` (zero sidecar required)."""
     adapter = PhotonV2Adapter(pconfig)
     try:
         last_id: Optional[str] = None
@@ -828,7 +1097,12 @@ async def standalone_send_v2(
                 return send_error(res.error or "Photon v2 send failed")
             last_id = res.message_id
         for path in media_files or []:
-            res = await adapter.send_document(chat_id, str(path))
+            p = Path(str(path))
+            mime = (mimetypes.guess_type(p.name)[0] or "").lower()
+            if mime.startswith("audio/"):
+                res = await adapter.send_voice(chat_id, str(path))
+            else:
+                res = await adapter.send_document(chat_id, str(path))
             if not res.success:
                 return send_error(res.error or f"Photon v2 media send failed for {path}")
             last_id = res.message_id or last_id
