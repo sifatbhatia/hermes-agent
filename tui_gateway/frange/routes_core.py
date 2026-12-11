@@ -146,7 +146,7 @@ def _copy_env_key(root_home: Path, target_home: Path, key_name: str) -> None:
     _atomic_write(dst, "\n".join(lines) + "\n")
 
 
-def register_core_routes(app_routes: list, *, runner: Any, cache: SwrCache, hub: FrangePushHub, port: int, token: str) -> None:
+def register_core_routes(app_routes: list, *, runner: Any, cache: SwrCache, hub: FrangePushHub, port: int, token: str, delete_external) -> None:
     from starlette.routing import Route
 
     bind_runner(runner)
@@ -237,6 +237,11 @@ def register_core_routes(app_routes: list, *, runner: Any, cache: SwrCache, hub:
             if not sid:
                 return JSONResponse({"error": "missing sessionId"}, status_code=400)
             rec = get_registry().get(sid) or get_registry().by_session(sid) or {}
+            if rec.get("agent"):
+                await delete_external(rec)
+                cache.invalidate("sessions")
+                hub.publish("sessions")
+                return JSONResponse({"ok": True})
             await mutate_session(rec.get("sessionId") or sid, "delete", {}, profile=rec.get("profile"))
             get_registry().remove(sid)
             cache.invalidate("sessions")

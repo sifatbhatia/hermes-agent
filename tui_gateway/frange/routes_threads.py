@@ -641,7 +641,7 @@ async def _adopt_resumed(
     }
 
 
-def register_thread_routes(app_routes: list, *, cache: SwrCache, hub: FrangePushHub) -> None:
+def register_thread_routes(app_routes: list, *, cache: SwrCache, hub: FrangePushHub, external_agents, delete_external) -> None:
     from starlette.routing import Route
 
     async def open_thread(req: Request) -> JSONResponse:
@@ -653,6 +653,8 @@ def register_thread_routes(app_routes: list, *, cache: SwrCache, hub: FrangePush
             status_only = body.get("statusOnly") is True
             lazy_tools = body.get("lazyTools") is True
             rec = get_registry().get(sid) or get_registry().by_session(sid) or {}
+            if rec.get("agent"):
+                return JSONResponse(external_agents.open(sid, status_only=status_only))
             profile = rec.get("profile")
             resumed = await dispatch_rpc(
                 "session.resume",
@@ -723,6 +725,9 @@ def register_thread_routes(app_routes: list, *, cache: SwrCache, hub: FrangePush
         try:
             body = await req.json()
             tid = str(body.get("threadId") or "").strip()
+            rec = get_registry().get(tid) or {}
+            if rec.get("agent"):
+                return JSONResponse({"error": "This agent does not offer model selection yet"}, status_code=400)
             rec = await ensure_thread_record(tid)
             payload: dict[str, Any] = {"model": str(body.get("model") or "")}
             if body.get("provider"):
@@ -801,6 +806,10 @@ def register_thread_routes(app_routes: list, *, cache: SwrCache, hub: FrangePush
         try:
             body = await req.json()
             tid = str(body.get("threadId") or "").strip()
+            rec = get_registry().get(tid) or {}
+            if rec.get("agent"):
+                external_agents.interrupt(tid)
+                return JSONResponse({"ok": True})
             rec = await ensure_thread_record(tid)
             sid = rec["sessionId"]
             profile = rec.get("profile")
@@ -829,6 +838,10 @@ def register_thread_routes(app_routes: list, *, cache: SwrCache, hub: FrangePush
             kind = "approval" if body.get("kind") == "approval" else "clarify"
             prompt_id = str(body.get("promptId") or "")
             value = str(body.get("value") or "")
+            rec = get_registry().get(tid) or {}
+            if rec.get("agent"):
+                ok = external_agents.answer(tid, prompt_id, value)
+                return JSONResponse({"ok": ok}, status_code=200 if ok else 404)
             rec = await ensure_thread_record(tid)
             sid = rec["sessionId"]
             profile = rec.get("profile")
@@ -873,7 +886,11 @@ def register_thread_routes(app_routes: list, *, cache: SwrCache, hub: FrangePush
             body = await req.json()
             tid = str(body.get("threadId") or "").strip()
             if tid:
-                get_registry().remove(tid)
+                rec = get_registry().get(tid) or {}
+                if rec.get("agent"):
+                    await delete_external(rec)
+                else:
+                    get_registry().remove(tid)
                 cache.invalidate("sessions")
                 hub.publish("sessions")
             return JSONResponse({"ok": True})

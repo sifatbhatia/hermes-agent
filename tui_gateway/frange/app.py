@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -17,6 +18,10 @@ from starlette.routing import Route
 
 from .agui import register_agui_routes
 from .auth import load_or_create_token, token_matches
+from .auth import companion_data_dir
+from .external_agents.service import ExternalAgentService
+from .external_agents.terminal import TerminalHost
+from .state import get_registry
 from .cache import SwrCache
 from .push_sse import FrangePushHub
 from .routes_automation import register_automation_routes
@@ -56,18 +61,32 @@ def create_frange_app(
     resolved_token, _cfg = (token, {}) if token else load_or_create_token()
     cache = SwrCache()
     hub = FrangePushHub()
+    external_agents = ExternalAgentService(companion_data_dir(), get_registry())
+    terminal_host = TerminalHost()
+    terminal_lifecycle_lock = asyncio.Lock()
+    async def delete_external(record):
+        tid = record["threadId"]
+        if record.get("agent") == "freebuff":
+            async with terminal_lifecycle_lock:
+                try:
+                    await asyncio.to_thread(terminal_host.stop, tid)
+                except ValueError:
+                    pass
+                get_registry().remove(tid)
+        else:
+            await asyncio.to_thread(external_agents.remove, tid)
     hub.on_invalidate(lambda kind: cache.invalidate(kind))
 
     routes: list[Route] = []
-    register_core_routes(routes, runner=runner, cache=cache, hub=hub, port=port, token=resolved_token)
+    register_core_routes(routes, runner=runner, cache=cache, hub=hub, port=port, token=resolved_token, delete_external=delete_external)
     register_media_routes(routes)
-    register_thread_routes(routes, cache=cache, hub=hub)
+    register_thread_routes(routes, cache=cache, hub=hub, external_agents=external_agents, delete_external=delete_external)
     register_provider_routes(routes, cache=cache)
     register_automation_routes(routes)
     register_room_routes(routes, cache=cache, hub=hub)
     register_browser_routes(routes)
-    register_extra_routes(routes)
-    register_agui_routes(routes, cache=cache, hub=hub)
+    register_extra_routes(routes, terminal_host, external_agents, terminal_lifecycle_lock)
+    register_agui_routes(routes, cache=cache, hub=hub, external_agents=external_agents)
 
     async def frange_events(req: Request) -> StreamingResponse:
         return StreamingResponse(
@@ -81,7 +100,7 @@ def create_frange_app(
     async def auth_and_cors(request: Request, call_next):
         if request.method == "OPTIONS":
             return Response(status_code=204, headers=_CORS_HEADERS)
-        if request.url.path != "/health":
+        if request.url.path != "/health" and request.url.path not in {'/terminal', '/terminal/app.js', '/terminal/xterm.js', '/terminal/fit.js', '/terminal/xterm.css'}:
             hdr = request.headers.get("authorization")
             qtok = request.query_params.get("token")
             if not token_matches(hdr, resolved_token) and not (qtok and token_matches(f"Bearer {qtok}", resolved_token)):
@@ -91,7 +110,15 @@ def create_frange_app(
             resp.headers.setdefault(k, v)
         return resp
 
-    app = Starlette(routes=routes, middleware=[Middleware(BaseHTTPMiddleware, dispatch=auth_and_cors)])
+    @asynccontextmanager
+    async def lifespan(_app):
+        try:
+            yield
+        finally:
+            external_agents.close()
+            await asyncio.to_thread(terminal_host.close)
+
+    app = Starlette(routes=routes, middleware=[Middleware(BaseHTTPMiddleware, dispatch=auth_and_cors)], lifespan=lifespan)
     return app, hub
 
 

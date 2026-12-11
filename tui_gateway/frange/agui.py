@@ -698,7 +698,7 @@ async def _stage_prompt(session_id: str, content: Any, *, profile: str | None) -
     return "\n\n".join(p for p in parts if p)
 
 
-def register_agui_routes(app_routes: list, *, cache: SwrCache, hub: FrangePushHub) -> None:
+def register_agui_routes(app_routes: list, *, cache: SwrCache, hub: FrangePushHub, external_agents) -> None:
     from starlette.routing import Route
 
     async def info(_req: Request) -> JSONResponse:
@@ -718,6 +718,25 @@ def register_agui_routes(app_routes: list, *, cache: SwrCache, hub: FrangePushHu
             if isinstance(msg, dict) and msg.get("role") == "user":
                 last_user_content = msg.get("content", "")
                 break
+
+        record = get_registry().get(thread_id) or {}
+        if record.get("agent"):
+            if isinstance(last_user_content, list):
+                parts = [str(part.get("text") or "") for part in last_user_content if isinstance(part, dict) and part.get("type") == "text"]
+                prompt = "\n".join(parts)
+                if any(isinstance(part, dict) and part.get("type") != "text" for part in last_user_content):
+                    prompt += "\n\n(Files attached in the app are not sent to coding agents yet.)"
+            else:
+                prompt = str(last_user_content or "")
+
+            def external_stream():
+                try:
+                    for event in external_agents.run(thread_id, prompt, run_id):
+                        yield _sse({**event, "timestamp": _now_ms()})
+                except Exception as exc:
+                    yield _sse({"type": "RUN_ERROR", "message": str(exc), "timestamp": _now_ms()})
+
+            return StreamingResponse(external_stream(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
         async def _stream() -> AsyncIterator[str]:
             started = time.perf_counter()
