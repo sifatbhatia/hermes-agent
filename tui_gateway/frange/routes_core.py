@@ -246,13 +246,11 @@ def register_core_routes(app_routes: list, *, runner: Any, cache: SwrCache, hub:
             return JSONResponse({"error": str(exc)}, status_code=502)
 
     async def list_bots(_req: Request) -> JSONResponse:
-        async def _load() -> dict[str, Any]:
-            r = await dispatch_rpc("profiles.list", {})
-            presence = collect_bot_presence(runner)
+        def _enrich_bots(profiles: list[dict[str, Any]], presence: dict[str, str]) -> list[dict[str, Any]]:
             root_cfg = _read_yaml(_hermes_root() / "config.yaml")
             root_model = str((root_cfg.get("model") or {}).get("default") or "") if isinstance(root_cfg.get("model"), dict) else ""
             bots = []
-            for p in (r or {}).get("profiles") or []:
+            for p in profiles:
                 meta = (p.get("ui_meta") or {}).get("hermes-bots") or {}
                 name = str(p.get("name") or "")
                 canon = p.get("canonical_session") or {}
@@ -274,6 +272,13 @@ def register_core_routes(app_routes: list, *, runner: Any, cache: SwrCache, hub:
                     "preview": canon.get("preview"),
                     "presence": presence.get(name, "idle"),
                 })
+            return bots
+
+        async def _load() -> dict[str, Any]:
+            r = await dispatch_rpc("profiles.list", {})
+            presence = collect_bot_presence(runner)
+            profiles = list((r or {}).get("profiles") or [])
+            bots = await asyncio.to_thread(_enrich_bots, profiles, presence)
             return {"bots": bots}
 
         try:
@@ -290,57 +295,65 @@ def register_core_routes(app_routes: list, *, runner: Any, cache: SwrCache, hub:
             home = _profile_home(profile)
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
-        cfg = _read_yaml(home / "config.yaml")
-        root_cfg = _read_yaml(_hermes_root() / "config.yaml")
-        model = cfg.get("model") if isinstance(cfg.get("model"), dict) else {}
-        soul_path = home / "SOUL.md"
-        soul = soul_path.read_text(encoding="utf-8") if soul_path.is_file() else ""
-        fbs = cfg.get("fallback_providers") if isinstance(cfg.get("fallback_providers"), list) else []
-        return JSONResponse({
-            "profile": profile,
-            "provider": str(model.get("provider") or ""),
-            "model": str(model.get("default") or ""),
-            "baseUrl": str(model.get("base_url") or ""),
-            "fallbackProviders": [
-                {"provider": str(f.get("provider") or ""), "model": str(f.get("model") or "")}
-                for f in fbs if isinstance(f, dict)
-            ],
-            "soul": soul,
-            "seatable": _is_seatable(root_cfg, profile),
-        })
+
+        def _read_bot() -> dict[str, Any]:
+            cfg = _read_yaml(home / "config.yaml")
+            root_cfg = _read_yaml(_hermes_root() / "config.yaml")
+            model = cfg.get("model") if isinstance(cfg.get("model"), dict) else {}
+            soul_path = home / "SOUL.md"
+            soul = soul_path.read_text(encoding="utf-8") if soul_path.is_file() else ""
+            fbs = cfg.get("fallback_providers") if isinstance(cfg.get("fallback_providers"), list) else []
+            return {
+                "profile": profile,
+                "provider": str(model.get("provider") or ""),
+                "model": str(model.get("default") or ""),
+                "baseUrl": str(model.get("base_url") or ""),
+                "fallbackProviders": [
+                    {"provider": str(f.get("provider") or ""), "model": str(f.get("model") or "")}
+                    for f in fbs if isinstance(f, dict)
+                ],
+                "soul": soul,
+                "seatable": _is_seatable(root_cfg, profile),
+            }
+
+        return JSONResponse(await asyncio.to_thread(_read_bot))
 
     async def save_bot_config(req: Request) -> JSONResponse:
         try:
             body = await req.json()
             profile = str(body.get("profile") or "").strip()
             home = _profile_home(profile)
-            home.mkdir(parents=True, exist_ok=True)
-            if isinstance(body.get("soul"), str):
-                _atomic_write(home / "SOUL.md", body["soul"])
-            cfg_path = home / "config.yaml"
-            cfg = _read_yaml(cfg_path)
-            model = cfg.get("model") if isinstance(cfg.get("model"), dict) else {}
-            if isinstance(body.get("provider"), str) and body["provider"].strip():
-                prov = body["provider"].strip()
-                model["provider"] = prov
-                if prov in PROVIDER_DEFAULT_URL and not body.get("baseUrl"):
-                    model["base_url"] = PROVIDER_DEFAULT_URL[prov]
-                if prov in PROVIDER_ENV_KEY and profile != "default":
-                    _copy_env_key(_hermes_root(), home, PROVIDER_ENV_KEY[prov])
-            if isinstance(body.get("model"), str) and body["model"].strip():
-                model["default"] = body["model"].strip()
-            if isinstance(body.get("baseUrl"), str) and body["baseUrl"].strip():
-                model["base_url"] = body["baseUrl"].strip()
-            cfg["model"] = model
-            if isinstance(body.get("fallbackProviders"), list):
-                cfg["fallback_providers"] = [
-                    {"provider": str(f.get("provider") or "").strip(), "model": str(f.get("model") or "").strip()}
-                    for f in body["fallbackProviders"]
-                    if isinstance(f, dict) and str(f.get("provider") or "").strip() and str(f.get("model") or "").strip()
-                ]
-            _atomic_write(cfg_path, yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True, width=1000))
-            if isinstance(body.get("seatable"), bool) and profile != "default":
-                _set_seatable(_hermes_root(), profile, body["seatable"])
+
+            def _write_bot() -> None:
+                home.mkdir(parents=True, exist_ok=True)
+                if isinstance(body.get("soul"), str):
+                    _atomic_write(home / "SOUL.md", body["soul"])
+                cfg_path = home / "config.yaml"
+                cfg = _read_yaml(cfg_path)
+                model = cfg.get("model") if isinstance(cfg.get("model"), dict) else {}
+                if isinstance(body.get("provider"), str) and body["provider"].strip():
+                    prov = body["provider"].strip()
+                    model["provider"] = prov
+                    if prov in PROVIDER_DEFAULT_URL and not body.get("baseUrl"):
+                        model["base_url"] = PROVIDER_DEFAULT_URL[prov]
+                    if prov in PROVIDER_ENV_KEY and profile != "default":
+                        _copy_env_key(_hermes_root(), home, PROVIDER_ENV_KEY[prov])
+                if isinstance(body.get("model"), str) and body["model"].strip():
+                    model["default"] = body["model"].strip()
+                if isinstance(body.get("baseUrl"), str) and body["baseUrl"].strip():
+                    model["base_url"] = body["baseUrl"].strip()
+                cfg["model"] = model
+                if isinstance(body.get("fallbackProviders"), list):
+                    cfg["fallback_providers"] = [
+                        {"provider": str(f.get("provider") or "").strip(), "model": str(f.get("model") or "").strip()}
+                        for f in body["fallbackProviders"]
+                        if isinstance(f, dict) and str(f.get("provider") or "").strip() and str(f.get("model") or "").strip()
+                    ]
+                _atomic_write(cfg_path, yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True, width=1000))
+                if isinstance(body.get("seatable"), bool) and profile != "default":
+                    _set_seatable(_hermes_root(), profile, body["seatable"])
+
+            await asyncio.to_thread(_write_bot)
             cache.invalidate("bots")
             cache.invalidate("rooms")
             hub.publish("bots")
@@ -365,17 +378,21 @@ def register_core_routes(app_routes: list, *, runner: Any, cache: SwrCache, hub:
             fbs = body.get("fallbackProviders")
             if not isinstance(fbs, list):
                 fbs = [{"provider": "openai-codex", "model": "gpt-6-luna"}]
-            home.mkdir(parents=True, exist_ok=True)
-            _atomic_write(home / "SOUL.md", soul + "\n")
-            cfg = {
-                "model": {"provider": provider, "default": model, **({"base_url": base_url} if base_url else {})},
-                "fallback_providers": fbs,
-            }
-            _atomic_write(home / "config.yaml", yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True, width=1000))
-            if provider in PROVIDER_ENV_KEY:
-                _copy_env_key(_hermes_root(), home, PROVIDER_ENV_KEY[provider])
-            if seatable:
-                _set_seatable(_hermes_root(), name, True)
+
+            def _create_sync() -> None:
+                home.mkdir(parents=True, exist_ok=True)
+                _atomic_write(home / "SOUL.md", soul + "\n")
+                cfg = {
+                    "model": {"provider": provider, "default": model, **({"base_url": base_url} if base_url else {})},
+                    "fallback_providers": fbs,
+                }
+                _atomic_write(home / "config.yaml", yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True, width=1000))
+                if provider in PROVIDER_ENV_KEY:
+                    _copy_env_key(_hermes_root(), home, PROVIDER_ENV_KEY[provider])
+                if seatable:
+                    _set_seatable(_hermes_root(), name, True)
+
+            await asyncio.to_thread(_create_sync)
             cache.invalidate("bots")
             cache.invalidate("rooms")
             hub.publish("bots")
@@ -391,9 +408,10 @@ def register_core_routes(app_routes: list, *, runner: Any, cache: SwrCache, hub:
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
         rpc_params = {"profile": profile} if profile else {}
-        status_res, list_res = await asyncio.gather(
+        status_res, list_res, cfg = await asyncio.gather(
             dispatch_rpc("mcp.servers.status", rpc_params, profile=profile),
             dispatch_rpc("mcp.servers.list", rpc_params, profile=profile),
+            asyncio.to_thread(_read_yaml, home / "config.yaml"),
             return_exceptions=True,
         )
         merged: dict[str, dict[str, Any]] = {}
@@ -406,8 +424,7 @@ def register_core_routes(app_routes: list, *, runner: Any, cache: SwrCache, hub:
                 if isinstance(s, dict) and s.get("name"):
                     cur = merged.setdefault(str(s["name"]), {})
                     cur.update(s)
-        cfg = _read_yaml(home / "config.yaml")
-        raw = cfg.get("mcp_servers")
+        raw = cfg.get("mcp_servers") if isinstance(cfg, dict) else None
         if isinstance(raw, dict):
             for name, entry in raw.items():
                 e = entry if isinstance(entry, dict) else {}
@@ -426,12 +443,18 @@ def register_core_routes(app_routes: list, *, runner: Any, cache: SwrCache, hub:
             prof = str(body.get("profile") or "").strip()
             home = _profile_home(prof or "default")
             cfg_path = home / "config.yaml"
-            cfg = _read_yaml(cfg_path)
-            raw = cfg.get("mcp_servers")
-            if not isinstance(raw, dict) or name not in raw or not isinstance(raw[name], dict):
+
+            def _toggle_sync() -> bool:
+                cfg = _read_yaml(cfg_path)
+                raw = cfg.get("mcp_servers")
+                if not isinstance(raw, dict) or name not in raw or not isinstance(raw[name], dict):
+                    return False
+                raw[name]["enabled"] = enabled
+                _atomic_write(cfg_path, yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True, width=1000))
+                return True
+
+            if not await asyncio.to_thread(_toggle_sync):
                 return JSONResponse({"error": f"Unknown MCP server '{name}'."}, status_code=404)
-            raw[name]["enabled"] = enabled
-            _atomic_write(cfg_path, yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True, width=1000))
             return JSONResponse({"ok": True, "name": name, "enabled": enabled})
         except Exception as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)

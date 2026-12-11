@@ -4,6 +4,7 @@ save/disconnect keys, custom providers/models CRUD, and fallback chain.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import os
 import re
@@ -181,17 +182,22 @@ def register_provider_routes(app_routes: list, *, cache: SwrCache | None = None)
                 return JSONResponse({"error": "model is required"}, status_code=400)
             home = _profile_home(profile)
             cfg_path = home / "config.yaml"
-            cfg = _read_yaml(cfg_path)
-            m = cfg.get("model")
-            if not isinstance(m, dict):
-                m = {}
-                cfg["model"] = m
-            m["default"] = model
-            if provider:
-                m["provider"] = provider
-            _atomic_write(cfg_path, yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True, width=1000))
+
+            def _save_default() -> str | None:
+                cfg = _read_yaml(cfg_path)
+                m = cfg.get("model")
+                if not isinstance(m, dict):
+                    m = {}
+                    cfg["model"] = m
+                m["default"] = model
+                if provider:
+                    m["provider"] = provider
+                _atomic_write(cfg_path, yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True, width=1000))
+                return provider or m.get("provider")
+
+            resolved_provider = await asyncio.to_thread(_save_default)
             _invalidate()
-            return JSONResponse({"model": model, "provider": provider or m.get("provider")})
+            return JSONResponse({"model": model, "provider": resolved_provider})
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
         except Exception as exc:
@@ -235,7 +241,7 @@ def register_provider_routes(app_routes: list, *, cache: SwrCache | None = None)
     async def providers_custom_get(req: Request) -> JSONResponse:
         profile = req.query_params.get("profile") or None
         try:
-            cfg = _read_yaml(_profile_home(profile) / "config.yaml")
+            cfg = await asyncio.to_thread(_read_yaml, _profile_home(profile) / "config.yaml")
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
         items = [_sanitize_custom(p) for p in (cfg.get("custom_providers") or [])]
@@ -247,45 +253,50 @@ def register_provider_routes(app_routes: list, *, cache: SwrCache | None = None)
             profile = str(body.get("profile") or "").strip() or None
             home = _profile_home(profile)
             cfg_path = home / "config.yaml"
-            cfg = _read_yaml(cfg_path)
-            existing = [_sanitize_custom(p) for p in (cfg.get("custom_providers") or [])]
-            providers = [p for p in existing if p is not None]
 
-            if body.get("remove"):
-                target = str(body.get("name") or "").strip().lower()
-                providers = [p for p in providers if p["name"].lower() != target]
-            elif isinstance(body.get("providers"), list):
-                providers = [p for p in (_sanitize_custom(x) for x in body["providers"]) if p is not None]
-            else:
-                name = str(body.get("name") or "").strip()
-                base_url = str(body.get("base_url") or "").strip()
-                if not name or not base_url:
-                    return JSONResponse({"error": "name and base_url are required"}, status_code=400)
-                api_key = str(body.get("api_key") or body.get("apiKey") or "").strip()
-                key_env = str(body.get("api_key_env") or body.get("key_env") or "").strip()
-                if api_key:
-                    if not key_env:
-                        key_env = _derive_custom_key_env(base_url)
-                    _write_env_key(home, key_env, api_key)
-                entry: dict[str, Any] = {"name": name, "base_url": base_url}
-                if key_env:
-                    entry["api_key_env"] = key_env
-                if isinstance(body.get("models"), list):
-                    entry["models"] = body["models"]
-                if body.get("api_mode"):
-                    entry["api_mode"] = str(body["api_mode"])
-                orig = str(body.get("originalName") or name).strip().lower()
-                replaced = False
-                for i, p in enumerate(providers):
-                    if p["name"].lower() == orig:
-                        providers[i] = {**p, **entry}
-                        replaced = True
-                        break
-                if not replaced:
-                    providers.append(entry)
+            def _save_custom() -> list[dict[str, Any]]:
+                cfg = _read_yaml(cfg_path)
+                existing = [_sanitize_custom(p) for p in (cfg.get("custom_providers") or [])]
+                providers = [p for p in existing if p is not None]
 
-            cfg["custom_providers"] = providers
-            _atomic_write(cfg_path, yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True, width=1000))
+                if body.get("remove"):
+                    target = str(body.get("name") or "").strip().lower()
+                    providers = [p for p in providers if p["name"].lower() != target]
+                elif isinstance(body.get("providers"), list):
+                    providers = [p for p in (_sanitize_custom(x) for x in body["providers"]) if p is not None]
+                else:
+                    name = str(body.get("name") or "").strip()
+                    base_url = str(body.get("base_url") or "").strip()
+                    if not name or not base_url:
+                        raise ValueError("name and base_url are required")
+                    api_key = str(body.get("api_key") or body.get("apiKey") or "").strip()
+                    key_env = str(body.get("api_key_env") or body.get("key_env") or "").strip()
+                    if api_key:
+                        if not key_env:
+                            key_env = _derive_custom_key_env(base_url)
+                        _write_env_key(home, key_env, api_key)
+                    entry: dict[str, Any] = {"name": name, "base_url": base_url}
+                    if key_env:
+                        entry["api_key_env"] = key_env
+                    if isinstance(body.get("models"), list):
+                        entry["models"] = body["models"]
+                    if body.get("api_mode"):
+                        entry["api_mode"] = str(body["api_mode"])
+                    orig = str(body.get("originalName") or name).strip().lower()
+                    replaced = False
+                    for i, p in enumerate(providers):
+                        if p["name"].lower() == orig:
+                            providers[i] = {**p, **entry}
+                            replaced = True
+                            break
+                    if not replaced:
+                        providers.append(entry)
+
+                cfg["custom_providers"] = providers
+                _atomic_write(cfg_path, yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True, width=1000))
+                return providers
+
+            providers = await asyncio.to_thread(_save_custom)
             _invalidate()
             return JSONResponse({"providers": providers})
         except ValueError as exc:
@@ -296,7 +307,7 @@ def register_provider_routes(app_routes: list, *, cache: SwrCache | None = None)
     async def providers_fallback_get(req: Request) -> JSONResponse:
         profile = req.query_params.get("profile") or None
         try:
-            cfg = _read_yaml(_profile_home(profile) / "config.yaml")
+            cfg = await asyncio.to_thread(_read_yaml, _profile_home(profile) / "config.yaml")
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
         raw = cfg.get("fallback_providers")
@@ -309,9 +320,13 @@ def register_provider_routes(app_routes: list, *, cache: SwrCache | None = None)
             provs = body.get("providers") if isinstance(body.get("providers"), list) else []
             home = _profile_home(profile)
             cfg_path = home / "config.yaml"
-            cfg = _read_yaml(cfg_path)
-            cfg["fallback_providers"] = provs
-            _atomic_write(cfg_path, yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True, width=1000))
+
+            def _save_fallback() -> None:
+                cfg = _read_yaml(cfg_path)
+                cfg["fallback_providers"] = provs
+                _atomic_write(cfg_path, yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True, width=1000))
+
+            await asyncio.to_thread(_save_fallback)
             _invalidate()
             return JSONResponse({"providers": provs})
         except ValueError as exc:
