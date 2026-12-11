@@ -81,7 +81,8 @@ def test_widget_directive_and_fence_render_to_frange_cards(tmp_path: Path):
     assert "--frange-bg" in card["css"]
 
 
-def test_frange_app_auth_health_presence_and_copilotkit_info():
+def test_frange_app_auth_health_presence_and_copilotkit_info(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("FRANGE_BRIDGE_DATA_DIR", str(tmp_path))
     runner = SimpleNamespace(
         session_authority=SimpleNamespace(profile_id="/home/hermes", sessions={}),
         _profile_authorities={
@@ -119,5 +120,75 @@ def test_frange_app_auth_health_presence_and_copilotkit_info():
 
     r_threads = client.get("/api/threads", headers=headers)
     assert r_threads.status_code == 200
-    assert any(t["profile"] == "devon" and t["profileConnected"] is True for t in r_threads.json()["threads"])
+    assert any(t.get("profile") == "devon" and t.get("profileConnected") is True for t in r_threads.json()["threads"])
     hub.close()
+
+
+def test_frange_media_routes_nonblocking_webp_dedup_range_and_uploads(tmp_path: Path, monkeypatch):
+    import base64
+    import threading
+    from tui_gateway.frange import routes_media
+
+    reg = routes_media.MediaRegistry(path=tmp_path / "media-registry.json")
+    reg._cache_dir = tmp_path / "media-cache"
+    monkeypatch.setattr(routes_media, "_MEDIA", reg)
+    monkeypatch.setattr(routes_media, "is_allowed_media_path", lambda p: p.is_file())
+
+    src = tmp_path / "sample.png"
+    src.write_bytes(b"0123456789" * 20)
+    entry = reg.register(str(src))
+    assert entry is not None
+
+    # Deduplicate concurrent lossless_webp transcodes for the same key
+    calls = {"n": 0}
+    gate = threading.Event()
+    entered = threading.Event()
+
+    def _fake_run(cmd, **_kw):
+        calls["n"] += 1
+        entered.set()
+        gate.wait(timeout=3.0)
+        Path(cmd[-1]).write_bytes(b"RIFFwebp")
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(reg, "_resolve_ffmpeg", lambda: "ffmpeg")
+    monkeypatch.setattr(routes_media.subprocess, "run", _fake_run)
+
+    results: list[Path | None] = []
+    t1 = threading.Thread(target=lambda: results.append(reg.lossless_webp(src)))
+    t2 = threading.Thread(target=lambda: results.append(reg.lossless_webp(src)))
+    t1.start()
+    assert entered.wait(timeout=2.0)
+    t2.start()
+    gate.set()
+    t1.join(timeout=3.0)
+    t2.join(timeout=3.0)
+    assert calls["n"] == 1
+    assert len(results) == 2 and results[0] == results[1] and results[0] is not None
+
+    runner = SimpleNamespace(session_authority=SimpleNamespace(profile_id="/home/hermes", sessions={}), _profile_authorities={})
+    app, hub = create_frange_app(runner=runner, token="tok", port=8788)
+    client = TestClient(app)
+    hdr = {"Authorization": "Bearer tok"}
+
+    # Range 206 + ETag 304 on /api/media/{id}
+    r_range = client.get(f"/api/media/{entry['id']}", headers={**hdr, "Range": "bytes=0-9"})
+    assert r_range.status_code == 206
+    assert r_range.content == b"0123456789"
+    etag = r_range.headers["etag"]
+    r_304 = client.get(f"/api/media/{entry['id']}", headers={**hdr, "If-None-Match": etag})
+    assert r_304.status_code == 304
+
+    # /api/uploads stores and takes round-trip
+    raw_up = b"hello upload bytes"
+    r_up = client.post(
+        "/api/uploads",
+        headers=hdr,
+        json={"name": "note.txt", "mimeType": "text/plain", "base64": base64.b64encode(raw_up).decode("ascii")},
+    )
+    assert r_up.status_code == 200
+    uid = r_up.json()["id"]
+    taken = routes_media.get_upload_store().take(uid)
+    assert taken is not None and taken[0] == raw_up
+    hub.close()
+

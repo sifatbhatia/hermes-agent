@@ -7,6 +7,7 @@ historical `frange-media:<id>` link continues resolving seamlessly after cutover
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -106,6 +107,9 @@ class MediaRegistry:
         self._path = path or (companion_data_dir() / "media-registry.json")
         self._cache_dir = companion_data_dir() / "media-cache"
         self._lock = threading.Lock()
+        self._webp_locks: dict[str, threading.Lock] = {}
+        self._ffmpeg_checked = False
+        self._ffmpeg_bin: str | None = None
         self._entries: dict[str, dict[str, Any]] = {}
         self._by_path: dict[str, str] = {}
         self._load()
@@ -171,10 +175,17 @@ class MediaRegistry:
         p = Path(entry["path"])
         return p if is_allowed_media_path(p) else None
 
+    def _resolve_ffmpeg(self) -> str | None:
+        if not self._ffmpeg_checked:
+            self._ffmpeg_bin = shutil.which("ffmpeg")
+            self._ffmpeg_checked = True
+        return self._ffmpeg_bin
+
     def lossless_webp(self, src: Path) -> Path | None:
         if src.suffix.lower() not in _LOSSLESS_WEBP_EXTS:
             return None
-        if not shutil.which("ffmpeg"):
+        ffmpeg = self._resolve_ffmpeg()
+        if not ffmpeg:
             return None
         try:
             st = src.stat()
@@ -183,16 +194,22 @@ class MediaRegistry:
             cached = self._cache_dir / f"{key}.lossless.webp"
             if cached.is_file() and cached.stat().st_size > 0:
                 return cached
-            tmp = self._cache_dir / f"{key}.{os.getpid()}.tmp.webp"
-            proc = subprocess.run(
-                ["ffmpeg", "-y", "-i", str(src), "-c:v", "libwebp", "-lossless", "1", "-compression_level", "4", str(tmp)],
-                capture_output=True,
-                timeout=25,
-            )
-            if proc.returncode == 0 and tmp.is_file() and 0 < tmp.stat().st_size < st.st_size:
-                os.replace(tmp, cached)
-                return cached
-            tmp.unlink(missing_ok=True)
+            with self._lock:
+                key_lock = self._webp_locks.setdefault(key, threading.Lock())
+            with key_lock:
+                if cached.is_file() and cached.stat().st_size > 0:
+                    return cached
+                tmp = self._cache_dir / f"{key}.{os.getpid()}.{threading.get_ident()}.tmp.webp"
+                proc = subprocess.run(
+                    [ffmpeg, "-y", "-i", str(src), "-c:v", "libwebp", "-lossless", "1", "-compression_level", "4", str(tmp)],
+                    capture_output=True,
+                    timeout=25,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                if proc.returncode == 0 and tmp.is_file() and 0 < tmp.stat().st_size < st.st_size:
+                    os.replace(tmp, cached)
+                    return cached
+                tmp.unlink(missing_ok=True)
         except Exception:
             pass
         return None
@@ -301,6 +318,20 @@ def _mime_for(path: Path) -> str:
     return guessed or "application/octet-stream"
 
 
+def _read_file_range(path: Path, start: int, end: int) -> bytes:
+    with path.open("rb") as fh:
+        fh.seek(start)
+        return fh.read(end - start + 1)
+
+
+def _decode_and_store_upload(raw_b64: str, *, name: str, mime: str) -> tuple[str, int]:
+    raw = base64.b64decode(raw_b64)
+    if not raw:
+        raise ValueError("empty upload")
+    uid = _UPLOADS.put(raw, name=name, mime_type=mime)
+    return uid, len(raw)
+
+
 def register_media_routes(app_routes: list) -> None:
     from starlette.routing import Route
 
@@ -316,18 +347,18 @@ def register_media_routes(app_routes: list) -> None:
             if room_resp is not None:
                 return room_resp
 
-        path = _MEDIA.resolve(media_id)
+        path = await asyncio.to_thread(_MEDIA.resolve, media_id)
         if path is None:
             return JSONResponse({"error": "media not found"}, status_code=404)
 
         accept = (req.headers.get("accept") or "").lower()
         serve_path = path
         if "image/webp" in accept:
-            webp = _MEDIA.lossless_webp(path)
+            webp = await asyncio.to_thread(_MEDIA.lossless_webp, path)
             if webp is not None:
                 serve_path = webp
 
-        st = serve_path.stat()
+        st = await asyncio.to_thread(serve_path.stat)
         etag = f'"m-{media_id}-{st.st_size}-{st.st_mtime_ns}"'
         if req.headers.get("if-none-match") == etag:
             return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "private, max-age=31536000, immutable"})
@@ -350,9 +381,7 @@ def register_media_routes(app_routes: list) -> None:
                 end = int(parts[1]) if len(parts) > 1 and parts[1] else size - 1
                 start = max(0, min(start, size - 1))
                 end = max(start, min(end, size - 1))
-                with serve_path.open("rb") as fh:
-                    fh.seek(start)
-                    chunk = fh.read(end - start + 1)
+                chunk = await asyncio.to_thread(_read_file_range, serve_path, start, end)
                 return Response(
                     content=chunk,
                     status_code=206,
@@ -362,19 +391,17 @@ def register_media_routes(app_routes: list) -> None:
             except (ValueError, OSError):
                 pass
 
-        return Response(content=serve_path.read_bytes(), status_code=200, media_type=mime, headers=base_headers)
+        data = await asyncio.to_thread(serve_path.read_bytes)
+        return Response(content=data, status_code=200, media_type=mime, headers=base_headers)
 
     async def upload_file(req: Request) -> JSONResponse:
         try:
             body = await req.json()
             raw_b64 = str(body.get("base64") or "")
-            raw = base64.b64decode(raw_b64)
-            if not raw:
-                return JSONResponse({"error": "empty upload"}, status_code=400)
             name = str(body.get("name") or "file")[:200]
             mime = str(body.get("mimeType") or "application/octet-stream")[:120]
-            uid = _UPLOADS.put(raw, name=name, mime_type=mime)
-            return JSONResponse({"id": uid, "size": len(raw)})
+            uid, size = await asyncio.to_thread(_decode_and_store_upload, raw_b64, name=name, mime=mime)
+            return JSONResponse({"id": uid, "size": size})
         except Exception as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
 
