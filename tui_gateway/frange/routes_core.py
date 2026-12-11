@@ -518,6 +518,30 @@ def register_core_routes(app_routes: list, *, runner: Any, cache: SwrCache, hub:
         rows = [{**r, "profileConnected": True} for r in get_registry().list()]
         return JSONResponse({"threads": rows})
 
+    async def photon_edge_inbound(req: Request) -> JSONResponse:
+        """Internal Phase 2 intake for `hermes-edge` durable Photon 2.0 queue."""
+        try:
+            body = await req.json()
+        except Exception:
+            return JSONResponse({"error": "invalid JSON"}, status_code=400)
+        event = body.get("event") if isinstance(body, dict) else None
+        if not isinstance(event, dict):
+            return JSONResponse({"error": "missing event object"}, status_code=400)
+        adapters = getattr(runner, "adapters", None) or {}
+        adapter = None
+        for plat, ad in adapters.items():
+            name = getattr(plat, "value", str(plat)).lower()
+            if name == "photon" and callable(getattr(ad, "_handle_event", None)):
+                adapter = ad
+                break
+        if adapter is None:
+            return JSONResponse({"error": "photon v2 adapter not ready"}, status_code=503)
+        try:
+            await adapter._handle_event(event)
+            return JSONResponse({"ok": True})
+        except Exception as exc:
+            return JSONResponse({"error": str(exc)}, status_code=500)
+
     app_routes.extend([
         Route("/health", health, methods=["GET"]),
         Route("/api/pairing", pairing, methods=["GET"]),
@@ -534,4 +558,5 @@ def register_core_routes(app_routes: list, *, runner: Any, cache: SwrCache, hub:
         Route("/api/mcp/test", mcp_test, methods=["POST"]),
         Route("/api/system/machines", system_machines, methods=["GET"]),
         Route("/api/rpc", generic_rpc, methods=["POST"]),
+        Route("/api/internal/photon/inbound", photon_edge_inbound, methods=["POST"]),
     ])

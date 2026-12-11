@@ -203,5 +203,17 @@ def test_frange_media_routes_nonblocking_webp_dedup_range_and_uploads(tmp_path: 
     taken_edge = store.take(edge_uid)
     assert taken_edge is not None and taken_edge[0] == b"edge-bytes" and taken_edge[1]["name"] == "edge.bin"
     assert not (store._dir / f"{edge_uid}.meta.json").exists()
+
+    # Phase 2 /api/internal/photon/inbound forwards to photon adapter._handle_event
+    seen_events: list[dict] = []
+
+    class _FakePhoton:
+        async def _handle_event(self, ev):
+            seen_events.append(ev)
+
+    runner.adapters = {"photon": _FakePhoton()}
+    r_ph = client.post("/api/internal/photon/inbound", headers=hdr, json={"event": {"id": "evt_edge_1", "type": "message.received"}})
+    assert r_ph.status_code == 200 and r_ph.json()["ok"] is True
+    assert len(seen_events) == 1 and seen_events[0]["id"] == "evt_edge_1"
     hub.close()
 

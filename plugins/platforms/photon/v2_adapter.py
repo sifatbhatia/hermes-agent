@@ -486,6 +486,20 @@ class PhotonV2Adapter(BasePlatformAdapter):
         if self._cursor > 0 and self._cursor_saved_at > 0 and (time.time() - self._cursor_saved_at) > 7 * 86400:
             logger.warning("[photon-v2] Saved cursor %d is older than 7 days; older events may not replay", self._cursor)
 
+        edge_owned = str(_get_scoped_secret("HERMES_EDGE_PHOTON", "false") or "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+        if edge_owned:
+            # Phase 2: hermes-edge owns the resilient Socket.IO stream + durable SQLite queue
+            # and delivers events via POST /api/internal/photon/inbound.
+            logger.info("[photon-v2] HERMES_EDGE_PHOTON=1: delegating Socket.IO ingress to hermes-edge")
+            self._connected = True
+            self._running = True
+            return True
+
         sio = socketio.AsyncClient(reconnection=True, reconnection_delay=2, reconnection_delay_max=30, logger=False)
         self._sio = sio
         sub_ack = asyncio.Event()
