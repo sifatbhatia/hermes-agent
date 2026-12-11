@@ -94,3 +94,15 @@ optional_env:
     description: "Tapback 👀/👍/👎 on messages as processing status and route tapbacks on bot messages to the agent (true/false, default false)"
     prompt: "Enable reaction tapbacks? (true/false)"
     password: false
+  - name: PHOTON_API_KEY
+    description: "Photon 2.0 (Beta) Bearer project API key (pho_sk_...) paired with a pho_prj_... project ID"
+    prompt: "Photon 2.0 API key (pho_sk_...)"
+    password: true
+  - name: PHOTON_API_ORIGIN
+    description: "Photon 2.0 API origin (default https://api.photon.codes)"
+    prompt: "Photon 2.0 API origin"
+    password: false
+  - name: PHOTON_AGENT_HANDLE
+    description: "Optional agent line handle (e.g. +16283167665) to filter inbound messages and resolve outbound senderId"
+    prompt: "Agent line handle (E.164)"
+    password: false

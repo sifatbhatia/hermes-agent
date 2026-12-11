@@ -49,6 +49,13 @@ from gateway.platforms.send_targets import regex_stripped_parser
 from utils import atomic_json_write
 
 from .auth import load_project_credentials
+from .v2_adapter import (
+    PhotonV2Adapter,
+    check_v2_requirements,
+    is_photon_v2,
+    load_v2_credentials,
+    standalone_send_v2,
+)
 # Sidecar dir resolution is lazy (never at import): it probes the filesystem and may
 # mirror files. Tests monkeypatch sidecar_paths._SIDECAR_DIR.
 from .sidecar_paths import _NPM_ERROR_LOG_MAX_CHARS, _is_in_sealed_bundle, _lock_newer_than_install, _npm_error_log, _sidecar_dir
@@ -233,6 +240,8 @@ def _is_timeout_error(exc: BaseException) -> bool:
 
 def check_requirements() -> bool:
     """Report readiness or permission to prepare at connect; never provision here."""
+    if is_photon_v2():
+        return check_v2_requirements()
     from pm import lazy_installs_allowed
 
     can_prepare = lazy_installs_allowed()
@@ -400,6 +409,9 @@ def _reinstall_sidecar_deps() -> None:
 
 def validate_config(cfg: PlatformConfig) -> bool:
     extra = cfg.extra or {}
+    v2_id, v2_key, _ = load_v2_credentials(extra)
+    if is_photon_v2(v2_id, v2_key) and v2_id and v2_key:
+        return True
     if (extra.get("project_id") or _get_scoped_secret("PHOTON_PROJECT_ID")) and (
             extra.get("project_secret") or _get_scoped_secret("PHOTON_PROJECT_SECRET")):
         return True
@@ -413,6 +425,14 @@ def is_connected(cfg: PlatformConfig) -> bool:
 
 def _env_enablement() -> Optional[dict]:
     """``env_enablement_fn``: seed ``PlatformConfig.extra`` so env-only setups appear in status."""
+    v2_id, v2_key, v2_origin = load_v2_credentials()
+    if is_photon_v2(v2_id, v2_key) and v2_id and v2_key:
+        return {
+            "project_id": v2_id,
+            "api_key": v2_key,
+            "api_origin": v2_origin,
+            **_seed_extra_from_env((), home_env="PHOTON_HOME_CHANNEL"),
+        }
     project_id, project_secret = load_project_credentials()
     if not (project_id and project_secret):
         return None
@@ -1768,6 +1788,9 @@ async def _standalone_send(
     media_files: Optional[list] = None,
     force_document: bool = False,
 ) -> dict[str, Any]:
+    v2_id, v2_key, _ = load_v2_credentials(pconfig.extra or {})
+    if is_photon_v2(v2_id, v2_key) and v2_id and v2_key:
+        return await standalone_send_v2(pconfig, chat_id, message, media_files=media_files)
     if not HTTPX_AVAILABLE:
         return send_error("httpx not installed")
     port = _coerce_port(
@@ -1830,13 +1853,20 @@ async def _standalone_send(
 _SEND_DM_GUID_RE = re.compile(r"^any;-;\+\d{6,}$")  # mirrors PhotonAdapter._DM_CHAT_GUID_RE
 
 
+def _build_adapter(cfg: PlatformConfig) -> BasePlatformAdapter:
+    v2_id, v2_key, _ = load_v2_credentials(cfg.extra or {})
+    if is_photon_v2(v2_id, v2_key):
+        return PhotonV2Adapter(cfg)
+    return PhotonAdapter(cfg)
+
+
 def register(ctx) -> None:
     """Called by the Hermes plugin loader at startup."""
     from . import cli as _cli  # local: avoid argparse work at module load
     ctx.register_platform(
         # DM GUIDs are adapter-native ids (mirrors the react handler).
         target_ref_syntax_fn=regex_stripped_parser(_SEND_DM_GUID_RE),
-        name="photon", label="iMessage via Photon", adapter_factory=lambda cfg: PhotonAdapter(cfg),
+        name="photon", label="iMessage via Photon", adapter_factory=_build_adapter,
         dashboard_description="Use Hermes through iMessage via Photon's managed Spectrum platform.",
         docs_url="https://hermes-agent.nousresearch.com/docs/user-guide/messaging/photon",
         check_fn=check_requirements, validate_config=validate_config, is_connected=is_connected,
