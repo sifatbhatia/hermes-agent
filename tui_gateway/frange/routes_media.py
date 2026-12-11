@@ -239,6 +239,14 @@ class UploadStore:
         with self._lock:
             meta = self._meta.pop(uid, None)
         p = self._dir / uid
+        meta_path = self._dir / f"{uid}.meta.json"
+        if meta is None and meta_path.is_file():
+            try:
+                loaded = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    meta = loaded
+            except Exception:
+                meta = None
         if meta is None or not p.is_file():
             return None
         try:
@@ -249,6 +257,7 @@ class UploadStore:
         finally:
             try:
                 p.unlink(missing_ok=True)
+                meta_path.unlink(missing_ok=True)
             except OSError:
                 pass
 

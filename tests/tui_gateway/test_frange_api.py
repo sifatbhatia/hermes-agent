@@ -190,5 +190,18 @@ def test_frange_media_routes_nonblocking_webp_dedup_range_and_uploads(tmp_path: 
     uid = r_up.json()["id"]
     taken = routes_media.get_upload_store().take(uid)
     assert taken is not None and taken[0] == raw_up
+
+    # Sidecar .meta.json handoff (for hermes-edge out-of-process uploads)
+    import uuid as _uuid
+    edge_uid = str(_uuid.uuid4())
+    store = routes_media.get_upload_store()
+    (store._dir / edge_uid).write_bytes(b"edge-bytes")
+    (store._dir / f"{edge_uid}.meta.json").write_text(
+        json.dumps({"name": "edge.bin", "mimeType": "application/octet-stream", "size": 10}),
+        encoding="utf-8",
+    )
+    taken_edge = store.take(edge_uid)
+    assert taken_edge is not None and taken_edge[0] == b"edge-bytes" and taken_edge[1]["name"] == "edge.bin"
+    assert not (store._dir / f"{edge_uid}.meta.json").exists()
     hub.close()
 
