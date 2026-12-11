@@ -297,3 +297,22 @@ def test_thinking_delta_stays_separate_from_reasoning_content() -> None:
     assert "brainstorming" not in reasoning
 
 
+def test_kanban_and_provider_routes_reject_path_traversal() -> None:
+    from starlette.testclient import TestClient
+    from tui_gateway.frange.app import create_frange_app
+
+    app, _hub = create_frange_app(runner=None, token="tok-sec", port=8787)
+    client = TestClient(app)
+    hdr = {"Authorization": "Bearer tok-sec"}
+
+    r_kb = client.get("/api/automation/kanban/tasks/..foo/t1", headers=hdr)
+    assert r_kb.status_code == 400
+    r_kb2 = client.get("/api/automation/kanban/tasks/..%2Fetc/t1", headers=hdr)
+    assert r_kb2.status_code in (400, 404)
+    r_prov = client.get("/api/providers/custom?profile=../default", headers=hdr)
+    assert r_prov.status_code == 400
+    r_fb = client.get("/api/providers/fallback?profile=../../secret", headers=hdr)
+    assert r_fb.status_code == 400
+
+
+

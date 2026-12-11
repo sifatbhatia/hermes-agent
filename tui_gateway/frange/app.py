@@ -62,7 +62,7 @@ def create_frange_app(
     register_core_routes(routes, runner=runner, cache=cache, hub=hub, port=port, token=resolved_token)
     register_media_routes(routes)
     register_thread_routes(routes, cache=cache, hub=hub)
-    register_provider_routes(routes)
+    register_provider_routes(routes, cache=cache)
     register_automation_routes(routes)
     register_room_routes(routes, cache=cache, hub=hub)
     register_browser_routes(routes)

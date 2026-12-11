@@ -16,8 +16,10 @@ import yaml
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
+from .cache import SwrCache
 from .state import dispatch_rpc
 
+_PROFILE_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 _CUSTOM_KEEP = (
     "name", "base_url", "api_key_env", "key_env", "models", "api_mode",
     "headers", "timeout", "default_model", "display_name", "enabled",
@@ -32,6 +34,8 @@ def _profile_home(profile: str | None) -> Path:
         root = Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes"))
     if not profile or profile == "default":
         return root
+    if not _PROFILE_RE.match(profile):
+        raise ValueError("Invalid profile name")
     return root / "profiles" / profile
 
 
@@ -128,24 +132,42 @@ def _sanitize_custom(entry: Any) -> dict[str, Any] | None:
     return out
 
 
-def register_provider_routes(app_routes: list) -> None:
+def register_provider_routes(app_routes: list, *, cache: SwrCache | None = None) -> None:
     from starlette.routing import Route
+
+    def _invalidate() -> None:
+        if cache is not None:
+            cache.invalidate("providers")
 
     async def providers_get(req: Request) -> JSONResponse:
         try:
             refresh = req.query_params.get("refresh") == "1"
             inc = req.query_params.get("include_unconfigured") != "0"
             profile = req.query_params.get("profile") or None
-            params: dict[str, Any] = {"include_unconfigured": inc}
+            if profile and profile != "default" and not _PROFILE_RE.match(profile):
+                return JSONResponse({"error": "Invalid profile name"}, status_code=400)
+
+            async def _load() -> dict[str, Any]:
+                params: dict[str, Any] = {"include_unconfigured": inc}
+                if refresh:
+                    params["refresh"] = True
+                raw = await dispatch_rpc("model.options", params, profile=profile)
+                provs = [_provider_row(p) for p in ((raw or {}).get("providers") or [])]
+                return {
+                    "providers": provs,
+                    "model": (raw or {}).get("model"),
+                    "provider": (raw or {}).get("provider"),
+                }
+
+            cache_key = f"providers:{profile or 'default'}:{int(inc)}"
             if refresh:
-                params["refresh"] = True
-            raw = await dispatch_rpc("model.options", params, profile=profile)
-            provs = [_provider_row(p) for p in ((raw or {}).get("providers") or [])]
-            return JSONResponse({
-                "providers": provs,
-                "model": (raw or {}).get("model"),
-                "provider": (raw or {}).get("provider"),
-            })
+                _invalidate()
+                payload = await _load()
+            elif cache is not None:
+                payload = await cache.get(cache_key, 30.0, 120.0, _load)
+            else:
+                payload = await _load()
+            return JSONResponse(payload)
         except Exception as exc:
             return JSONResponse({"error": str(exc)}, status_code=502)
 
@@ -168,7 +190,10 @@ def register_provider_routes(app_routes: list) -> None:
             if provider:
                 m["provider"] = provider
             _atomic_write(cfg_path, yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True, width=1000))
+            _invalidate()
             return JSONResponse({"model": model, "provider": provider or m.get("provider")})
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
         except Exception as exc:
             return JSONResponse({"error": str(exc)}, status_code=502)
 
@@ -183,6 +208,7 @@ def register_provider_routes(app_routes: list) -> None:
             if body.get("sessionId"):
                 params["session_id"] = str(body["sessionId"])
             res = await dispatch_rpc("model.save_key", params)
+            _invalidate()
             return JSONResponse({"provider": _provider_row((res or {}).get("provider"))})
         except Exception as exc:
             return JSONResponse({"error": str(exc)}, status_code=502)
@@ -197,6 +223,7 @@ def register_provider_routes(app_routes: list) -> None:
             if body.get("sessionId"):
                 params["session_id"] = str(body["sessionId"])
             res = await dispatch_rpc("model.disconnect", params)
+            _invalidate()
             return JSONResponse({
                 "slug": str((res or {}).get("slug") or slug),
                 "name": str((res or {}).get("name") or slug),
@@ -207,7 +234,10 @@ def register_provider_routes(app_routes: list) -> None:
 
     async def providers_custom_get(req: Request) -> JSONResponse:
         profile = req.query_params.get("profile") or None
-        cfg = _read_yaml(_profile_home(profile) / "config.yaml")
+        try:
+            cfg = _read_yaml(_profile_home(profile) / "config.yaml")
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
         items = [_sanitize_custom(p) for p in (cfg.get("custom_providers") or [])]
         return JSONResponse({"providers": [i for i in items if i is not None]})
 
@@ -256,13 +286,19 @@ def register_provider_routes(app_routes: list) -> None:
 
             cfg["custom_providers"] = providers
             _atomic_write(cfg_path, yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True, width=1000))
+            _invalidate()
             return JSONResponse({"providers": providers})
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
         except Exception as exc:
             return JSONResponse({"error": str(exc)}, status_code=502)
 
     async def providers_fallback_get(req: Request) -> JSONResponse:
         profile = req.query_params.get("profile") or None
-        cfg = _read_yaml(_profile_home(profile) / "config.yaml")
+        try:
+            cfg = _read_yaml(_profile_home(profile) / "config.yaml")
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
         raw = cfg.get("fallback_providers")
         return JSONResponse({"providers": raw if isinstance(raw, list) else []})
 
@@ -276,7 +312,10 @@ def register_provider_routes(app_routes: list) -> None:
             cfg = _read_yaml(cfg_path)
             cfg["fallback_providers"] = provs
             _atomic_write(cfg_path, yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True, width=1000))
+            _invalidate()
             return JSONResponse({"providers": provs})
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
         except Exception as exc:
             return JSONResponse({"error": str(exc)}, status_code=502)
 

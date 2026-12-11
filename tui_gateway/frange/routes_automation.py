@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
@@ -95,6 +96,9 @@ def _read_kanban_boards(include_archived: bool = False) -> tuple[bool, list[dict
         return False, [], [], str(exc)
 
 
+_BOARD_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]{1,120}$")
+
+
 def register_automation_routes(app_routes: list) -> None:
     from starlette.routing import Route
 
@@ -170,7 +174,14 @@ def register_automation_routes(app_routes: list) -> None:
     async def kanban_task_detail(req: Request) -> JSONResponse:
         board_slug = unquote(str(req.path_params.get("board_slug") or "")).strip()
         task_id = unquote(str(req.path_params.get("task_id") or "")).strip()
-        bfile = _hermes_home() / "kanban" / board_slug / "board.json"
+        if not board_slug or not _BOARD_SLUG_RE.match(board_slug) or ".." in board_slug:
+            return JSONResponse({"error": "invalid board slug"}, status_code=400)
+        kb_root = (_hermes_home() / "kanban").resolve()
+        bfile = (kb_root / board_slug / "board.json").resolve()
+        try:
+            bfile.relative_to(kb_root)
+        except ValueError:
+            return JSONResponse({"error": "invalid board slug"}, status_code=400)
         if not bfile.is_file():
             return JSONResponse({"error": "board not found"}, status_code=404)
         try:
