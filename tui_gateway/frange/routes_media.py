@@ -33,9 +33,11 @@ from .auth import companion_data_dir
 logger = logging.getLogger("tui_gateway.frange.media")
 
 _MAX_UPLOAD_BYTES = 25 * 1024 * 1024
+_MAX_MEDIA_BYTES = 100 * 1024 * 1024
 _UPLOAD_TTL_S = 3600.0
 _LOSSLESS_WEBP_EXTS = {".png", ".bmp", ".tiff", ".tif"}
-_MEDIA_LINE_RE = re.compile(r"(?m)^[ \t]*MEDIA:([^\r\n]+?)[ \t]*$")
+_MEDIA_LINE_RE = re.compile(r"(?m)^[ \t]*(?:\*\*)?MEDIA:\s*([^\r\n]+?)(?:\*\*)?[ \t]*$")
+_MEDIA_MARKER_SUFFIX_RE = re.compile(r"\s*\[\[[^\]]*\]\s*$")
 _MD_LINK_RE = re.compile(r"(!?\[[^\]]*\])\(([^)\r\n]+)\)")
 _WITHHELD_RE = re.compile(r"\[image preview withheld[^\]]*\]", re.IGNORECASE)
 
@@ -84,42 +86,149 @@ _IMAGE_EXTS = {".webp", ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".svg", ".heic"
 _AUDIO_EXTS = {".mp3", ".wav", ".ogg", ".opus", ".m4a", ".flac"}
 
 
-def _allowed_roots() -> list[Path]:
+def _hermes_roots() -> list[Path]:
+    """Every Hermes home whose credential stores the denylist must cover."""
     roots: list[Path] = []
-    home = Path.home()
     candidates = [
         os.environ.get("HERMES_HOME"),
         str(Path(os.environ["LOCALAPPDATA"]) / "hermes") if os.environ.get("LOCALAPPDATA") else None,
-        str(home / ".hermes"),
-        str(companion_data_dir()),
-        tempfile.gettempdir(),
+        str(Path.home() / ".hermes"),
     ]
     for c in candidates:
         if not c:
             continue
         try:
             p = Path(c).resolve()
-            if p not in roots:
-                roots.append(p)
+        except OSError:
+            continue
+        if p not in roots:
+            roots.append(p)
+        profiles = p / "profiles"
+        try:
+            if profiles.is_dir():
+                for child in profiles.iterdir():
+                    try:
+                        cp = child.resolve()
+                        if cp not in roots:
+                            roots.append(cp)
+                    except OSError:
+                        pass
         except OSError:
             pass
     return roots
 
 
+# Credential stores at a Hermes home root (mirrors the bridge + base.py `_ROOT_CREDENTIAL_PATHS`).
+_HERMES_CREDENTIAL_RELS = {
+    ".env", ".op.env", "auth.json", "auth.lock", "credentials", "config.yaml",
+    ".anthropic_oauth.json", "google_token.json", "google_client_secret.json",
+    "google_oauth_pending.json", "webhook_subscriptions.json", "bws_cache.json",
+    "bws_cache.enc.json", "op_cache.json", "photon-sidecar.json",
+    "state.db", "state.db-wal", "state.db-shm", "state.db-journal",
+    "kanban.db", "kanban.db-wal", "kanban.db-shm", "kanban.db-journal",
+}
+_HERMES_CREDENTIAL_DIRS = {
+    "mcp-tokens", "vault", "secrets", "pairing", "backend_migration", "webapp",
+    "sessions", "browser-profile",
+}
+# Hermes cache subdirs stay servable even inside the home (images/audio/documents agents produce).
+_HERMES_CACHE_SUBDIRS = {"images", "audio", "videos", "documents", "screenshots", "generated",
+                         "image_cache", "audio_cache", "video_cache", "document_cache", "browser_screenshots"}
+_DENIED_HOME_SUBPATHS = {".ssh", ".aws", ".gnupg", ".kube", ".docker", ".azure", ".gcloud"}
+_POSIX_SYSTEM_PREFIXES = ("/etc", "/proc", "/sys", "/dev", "/root", "/boot", "/var/log", "/var/lib", "/var/run")
+
+
+def _is_env_basename(name: str) -> bool:
+    n = name.lower()
+    return n == ".env" or n.startswith(".env.") or n.startswith(".env-")
+
+
+def _under(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
 def is_allowed_media_path(path: Path) -> bool:
+    """Default-allow with a credential/system denylist — mirrors the legacy bridge's
+    `validateMediaPath`: any regular file not under the denylist is servable.
+    The bearer token is the access boundary; this check only keeps credentials,
+    system files, and huge files out."""
     try:
         resolved = path.resolve()
     except OSError:
         return False
-    if not resolved.is_file():
+    try:
+        st = resolved.stat()
+    except OSError:
         return False
-    for root in _allowed_roots():
+    if not resolved.is_file() or st.st_size > _MAX_MEDIA_BYTES:
+        return False
+    if _is_env_basename(resolved.name):
+        return False
+
+    posix = os.name != "nt"
+    s = str(resolved).replace("\\", "/")
+    if posix and any(s == pfx or s.startswith(pfx + "/") for pfx in _POSIX_SYSTEM_PREFIXES):
+        return False
+    if not posix and len(s) > 2 and s[1] == ":" and s[2:].lower().startswith(":/windows/"):
+        return False
+
+    home = Path.home()
+    try:
+        home_resolved = home.resolve()
+    except OSError:
+        home_resolved = home
+    for sub in _DENIED_HOME_SUBPATHS:
+        if _under(resolved, home_resolved / sub):
+            return False
+
+    companion = companion_data_dir()
+    # The companion workspace and media cache are carved out of the otherwise-denied data dir.
+    companion_carveouts = [companion / "workspace", companion / "media-cache"]
+    for carve in companion_carveouts:
         try:
-            resolved.relative_to(root)
-            return True
+            if _under(resolved, carve.resolve()):
+                return True
+        except OSError:
+            pass
+
+    # The companion data dir holds bridge.json + transcripts: denied except the carve-outs.
+    try:
+        if _under(resolved, companion.resolve()):
+            return False
+    except OSError:
+        pass
+
+    for root in _hermes_roots():
+        if not _under(resolved, root):
+            continue
+        try:
+            rel = resolved.relative_to(root)
         except ValueError:
             continue
-    return False
+        parts = rel.parts
+        if not parts:
+            return False
+        # cache/<images|documents|…>/... stays servable — that's where attachments live.
+        if len(parts) >= 2 and parts[0] == "cache" and parts[1] in _HERMES_CACHE_SUBDIRS:
+            return True
+        if parts[0] in _HERMES_CREDENTIAL_DIRS:
+            return False
+        first_two = "/".join(parts[:2])
+        if parts[0] in _HERMES_CREDENTIAL_RELS or first_two in {
+            "auth/google_oauth.json", "cache/bws_cache.json", "cache/bws_cache.enc.json",
+            "cache/op_cache.json", "runtime/photon-sidecar.json",
+        }:
+            return False
+        if len(parts) >= 3 and parts[0] == "platforms" and parts[2] in ("session", "store", "pairing"):
+            return False
+        # Anything else inside a Hermes home (cache, generated media, uploads) is fine.
+        return True
+
+    return True
 
 
 class MediaRegistry:
@@ -141,14 +250,19 @@ class MediaRegistry:
             return
         try:
             raw = json.loads(self._path.read_text(encoding="utf-8"))
+            items: list[tuple[str, Any]] = []
             if isinstance(raw, dict):
-                for mid, info in raw.items():
-                    if isinstance(info, dict) and isinstance(info.get("path"), str):
-                        self._entries[str(mid)] = dict(info)
-                        self._by_path[info["path"]] = str(mid)
-                    elif isinstance(info, str):
-                        self._entries[str(mid)] = {"path": info}
-                        self._by_path[info] = str(mid)
+                items = list(raw.items())
+            elif isinstance(raw, list):
+                # Legacy bridge shape: JSON array of [id, info] pairs.
+                items = [(str(pair[0]), pair[1]) for pair in raw if isinstance(pair, list) and len(pair) == 2]
+            for mid, info in items:
+                if isinstance(info, dict) and isinstance(info.get("path"), str):
+                    self._entries[str(mid)] = dict(info)
+                    self._by_path[info["path"]] = str(mid)
+                elif isinstance(info, str):
+                    self._entries[str(mid)] = {"path": info}
+                    self._by_path[info] = str(mid)
         except Exception:
             logger.debug("Could not load media-registry.json", exc_info=True)
 
@@ -325,7 +439,7 @@ def rewrite_agent_media(text: str) -> str:
         return text
 
     def _replace_media_line(m: re.Match[str]) -> str:
-        raw = m.group(1).strip()
+        raw = _MEDIA_MARKER_SUFFIX_RE.sub("", m.group(1).strip()).strip().strip("*").strip()
         reg = _MEDIA.register(raw)
         if not reg:
             return m.group(0)
@@ -335,11 +449,22 @@ def rewrite_agent_media(text: str) -> str:
 
     out = _MEDIA_LINE_RE.sub(_replace_media_line, text)
 
+    def _clean_link_target(target: str) -> str:
+        t = target.strip()
+        if t.startswith("<") and t.endswith(">"):
+            t = t[1:-1]
+        if t.lower().startswith("file://"):
+            t = t[7:]
+            # `file:///C:/x` leaves `/C:/x` — drop the slash before a drive letter.
+            if len(t) >= 3 and t[0] == "/" and t[2] in (":", "|"):
+                t = t[1:]
+        return unquote(t)
+
     def _replace_md_link(m: re.Match[str]) -> str:
         prefix, target = m.group(1), m.group(2).strip()
         if target.startswith(("http://", "https://", "frange-media:", "/api/", "data:", "#")):
             return m.group(0)
-        clean = unquote(target[7:] if target.startswith("file:///") else target)
+        clean = _clean_link_target(target)
         reg = _MEDIA.register(clean)
         if not reg:
             return m.group(0)
@@ -390,35 +515,52 @@ def register_media_routes(app_routes: list) -> None:
         if path is None:
             return JSONResponse({"error": "media not found"}, status_code=404)
 
+        range_hdr = req.headers.get("range")
         accept = (req.headers.get("accept") or "").lower()
         serve_path = path
-        if "image/webp" in accept:
+        # Never slice a transcoded WebP for a Range request — the range must
+        # apply to the original bytes or PDF/media seeking breaks.
+        if "image/webp" in accept and not range_hdr:
             webp = await asyncio.to_thread(_MEDIA.lossless_webp, path)
             if webp is not None:
                 serve_path = webp
 
         st = await asyncio.to_thread(serve_path.stat)
         etag = f'"m-{media_id}-{st.st_size}-{st.st_mtime_ns}"'
-        if req.headers.get("if-none-match") == etag:
-            return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "private, max-age=31536000, immutable"})
-
-        mime = _mime_for(serve_path)
-        size = st.st_size
+        # Ids are stable per path while content can change: revalidate every time
+        # (ETag carries size+mtime so unchanged fetches are cheap 304s).
+        cache_ctrl = "private, no-cache"
         base_headers = {
             "ETag": etag,
-            "Cache-Control": "private, max-age=31536000, immutable",
+            "Cache-Control": cache_ctrl,
+            "Vary": "Accept",
             "Accept-Ranges": "bytes",
             "Content-Disposition": f'inline; filename="{path.name}"',
         }
+        if req.headers.get("if-none-match") == etag:
+            return Response(status_code=304, headers={"ETag": etag, "Cache-Control": cache_ctrl, "Vary": "Accept"})
 
-        range_hdr = req.headers.get("range")
+        mime = _mime_for(serve_path)
+        size = st.st_size
+
         if range_hdr and range_hdr.startswith("bytes="):
             spec = range_hdr[6:].split(",")[0].strip()
             parts = spec.split("-", 1)
             try:
-                start = int(parts[0]) if parts[0] else 0
-                end = int(parts[1]) if len(parts) > 1 and parts[1] else size - 1
-                start = max(0, min(start, size - 1))
+                if parts[0] == "":
+                    # Suffix range: `bytes=-500` means the last 500 bytes.
+                    tail = int(parts[1]) if len(parts) > 1 and parts[1] else 0
+                    start = max(0, size - tail)
+                    end = size - 1
+                else:
+                    start = int(parts[0])
+                    end = int(parts[1]) if len(parts) > 1 and parts[1] else size - 1
+                if start >= size:
+                    return Response(
+                        status_code=416,
+                        headers={**base_headers, "Content-Range": f"bytes */{size}"},
+                    )
+                start = max(0, start)
                 end = max(start, min(end, size - 1))
                 chunk = await asyncio.to_thread(_read_file_range, serve_path, start, end)
                 return Response(

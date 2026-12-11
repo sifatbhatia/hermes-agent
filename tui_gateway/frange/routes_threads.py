@@ -75,10 +75,11 @@ _STEER_WRAPPER_RE = re.compile(
     re.DOTALL,
 )
 _IMAGE_ATTACHED_AT_RE = re.compile(r"^\s*\[Image attached at:\s*(.+?)\]\s*$")
-_USER_IMAGE_SAVED_RE = re.compile(r"^\s*\[User attached image:\s*([^\]]+)\]\s*\(saved at\s+([^)]+)\)\s*$")
+_USER_IMAGE_SAVED_RE = re.compile(r"^\s*\[User attached image:\s*([^\]]+)\]\s*\(saved at\s+(.+)\)\s*$")
 _COMPANION_NOTE_RE = re.compile(r"\n*\[Companion app\][^\n]*")
 _ATTACHED_CONTEXT_RE = re.compile(r"\n*---\s*Attached Context\s*---\s*\n?", re.IGNORECASE)
-_FILE_REF_RE = re.compile(r"^@file:(.+?)(?:\s+[(—]|$)")
+_FILE_REF_RE = re.compile(r"^@file:(.+)$")
+_FILE_REF_SUFFIX_RE = re.compile(r"\s+(?:\(\d[\d,]*\s+tokens?\)|—.*)$")
 
 
 def is_browser_tool(name: str | None) -> bool:
@@ -378,7 +379,7 @@ def _clean_user_message(text: str) -> str:
         for line in context_blob.splitlines():
             m_ref = _FILE_REF_RE.match(line.strip())
             if m_ref:
-                context_refs.append(m_ref.group(1).strip())
+                context_refs.append(_FILE_REF_SUFFIX_RE.sub('', m_ref.group(1)).strip())
 
     out_lines: list[str] = []
     attached_names: set[str] = set()
@@ -412,7 +413,7 @@ def _clean_user_message(text: str) -> str:
             continue
         m_file_ref = _FILE_REF_RE.match(raw_line.strip())
         if m_file_ref:
-            ref_path = m_file_ref.group(1).strip()
+            ref_path = _FILE_REF_SUFFIX_RE.sub('', m_file_ref.group(1)).strip()
             fname = Path(ref_path.replace("\\", "/")).name or ref_path
             attached_names.add(fname.lower())
             add_media(ref_path, f"[User attached file: {fname}]")
