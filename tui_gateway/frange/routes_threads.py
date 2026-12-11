@@ -334,14 +334,18 @@ def _machinery_summary(kind: str | None, text: str, display_text: Any) -> str:
     return _first_line_summary(text) or "Background notice"
 
 
-def _media_markdown_for_path(raw_path: str) -> str | None:
-    """Register a user-attached local path and return `frange-media:` markdown, or None."""
+def _media_markdown_for_path(raw_path: str) -> tuple[str, tuple[str, str]] | None:
+    """Register a user-attached local path; return (markdown, dedupe-key) or None."""
     reg = register_media_path(raw_path)
     if not reg:
         return None
     if reg["kind"] == "image":
-        return f"![{reg['name']}]({reg['frangeUrl']})"
-    return f"[{reg['name']}]({reg['frangeUrl']})"
+        md = f"![{reg['name']}]({reg['frangeUrl']})"
+    else:
+        md = f"[{reg['name']}]({reg['frangeUrl']})"
+    # Hermes stores one attachment under two markers/paths (cache/images + native-inputs);
+    # same display name and byte size is the same file — emit it once.
+    return md, (str(reg.get("name") or "").lower(), str(reg.get("size") or ""))
 
 
 def _clean_user_message(text: str) -> str:
@@ -379,26 +383,39 @@ def _clean_user_message(text: str) -> str:
     out_lines: list[str] = []
     attached_names: set[str] = set()
     media_lines: list[str] = []
+    seen_media: set[tuple[str, str]] = set()
+
+    def add_media(raw_path: str, fallback: str) -> None:
+        res = _media_markdown_for_path(raw_path)
+        if res is None:
+            media_lines.append(fallback)
+            return
+        md, key = res
+        if key in seen_media:
+            return
+        seen_media.add(key)
+        media_lines.append(md)
+
     for raw_line in s.splitlines():
         m_img_at = _IMAGE_ATTACHED_AT_RE.match(raw_line)
         if m_img_at:
             raw_path = m_img_at.group(1).strip()
             fname = Path(raw_path.replace("\\", "/")).name or "image.png"
             attached_names.add(fname.lower())
-            media_lines.append(_media_markdown_for_path(raw_path) or f"[User attached image: {fname}]")
+            add_media(raw_path, f"[User attached image: {fname}]")
             continue
         m_saved = _USER_IMAGE_SAVED_RE.match(raw_line)
         if m_saved:
             fname, saved_path = m_saved.group(1).strip(), m_saved.group(2).strip()
             attached_names.add(fname.lower())
-            media_lines.append(_media_markdown_for_path(saved_path) or f"[User attached image: {fname}]")
+            add_media(saved_path, f"[User attached image: {fname}]")
             continue
         m_file_ref = _FILE_REF_RE.match(raw_line.strip())
         if m_file_ref:
             ref_path = m_file_ref.group(1).strip()
             fname = Path(ref_path.replace("\\", "/")).name or ref_path
             attached_names.add(fname.lower())
-            media_lines.append(_media_markdown_for_path(ref_path) or f"[User attached file: {fname}]")
+            add_media(ref_path, f"[User attached file: {fname}]")
             continue
         stripped = raw_line.strip()
         if attached_names and stripped.lower() in ("[screenshot]", "[image]", *attached_names):
@@ -407,8 +424,7 @@ def _clean_user_message(text: str) -> str:
 
     for ref in context_refs:
         fname = Path(ref.replace("\\", "/")).name or ref
-        md = _media_markdown_for_path(ref)
-        media_lines.append(md if md is not None else f"[User attached file: {fname}]")
+        add_media(ref, f"[User attached file: {fname}]")
 
     body = "\n".join(out_lines).strip()
     media_block = "\n".join(media_lines).strip()

@@ -306,3 +306,24 @@ def test_clean_user_message_projects_sent_media_markdown(tmp_path: Path, monkeyp
     out5 = routes_threads._clean_user_message(f"[User attached image: gone.png] (saved at {gone})")
     assert "frange-media:" not in out5
     assert "[User attached image: gone.png]" in out5
+
+
+def test_clean_user_message_dedupes_double_stored_attachments(tmp_path: Path, monkeypatch):
+    """Hermes stores one attachment as two markers (cache/images + native-inputs copies);
+    the projection must emit the media line once, not twice."""
+    from tui_gateway.frange import routes_media, routes_threads
+
+    reg = routes_media.MediaRegistry(path=tmp_path / "media-registry.json")
+    monkeypatch.setattr(routes_media, "_MEDIA", reg)
+    monkeypatch.setattr(routes_media, "is_allowed_media_path", lambda p: p.is_file())
+
+    img_a = tmp_path / "images" / "upload_x.png"
+    img_b = tmp_path / "native-inputs" / "upload_x.png"
+    img_a.parent.mkdir()
+    img_b.parent.mkdir()
+    img_a.write_bytes(b"same-bytes")
+    img_b.write_bytes(b"same-bytes")
+
+    text = f"what are these?\n\n[User attached image: upload_x.png] (saved at {img_a})\n\n[Image attached at: {img_b}]"
+    out = routes_threads._clean_user_message(text)
+    assert out.count("frange-media:") == 1, out
