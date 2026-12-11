@@ -183,3 +183,170 @@ def test_photon_env_keys_never_inherit_into_bot_profiles() -> None:
     for key in ("PHOTON_PROJECT_ID", "PHOTON_API_KEY", "PHOTON_PROJECT_SECRET", "PHOTON_AGENT_HANDLE", "SPECTRUM_PROJECT_ID"):
         assert is_inheritable_env_key(key) is False
     assert is_inheritable_env_key("OPENROUTER_API_KEY") is True
+
+
+def test_v2_clarify_session_key_fallback_and_poll_vote_resolution(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr("plugins.platforms.photon.v2_adapter.get_hermes_home", lambda: tmp_path)
+    monkeypatch.setenv("PHOTON_PROJECT_ID", "pho_prj_01m9hskfzpexzvk7n0px6gqp83")
+    monkeypatch.setenv("PHOTON_API_KEY", "pho_sk_test_key")
+
+    ad = v2_adapter.PhotonV2Adapter(PlatformConfig(enabled=True))
+    ad._space_senders["pho_spc_1"] = "pho_usr_agent"
+    received: list[Any] = []
+    awaited: list[str] = []
+
+    async def _capture(ev):
+        received.append(ev)
+
+    ad.set_message_handler(_capture)
+    monkeypatch.setattr("approval.clarify_gateway.mark_awaiting_text", lambda cid: awaited.append(cid))
+
+    poll_fail = {"flag": True}
+
+    def _respond(call: dict[str, Any]) -> _FakeResp:
+        body = call.get("json") or {}
+        if body.get("content", {}).get("type") == "poll":
+            if poll_fail["flag"]:
+                return _FakeResp(422, {"code": "UNSUPPORTED_CONTENT", "detail": "polls unsupported on Beta"})
+            return _FakeResp(202, {"id": "pho_msg_poll_1"})
+        return _FakeResp(202, {"id": "pho_msg_txt_1"})
+
+    fake_http = _FakeHttp(_respond)
+    ad._http = fake_http  # type: ignore[assignment]
+
+    # 1. Poll fails -> must accept session_key, mark_awaiting_text, and fall back to numbered text
+    res = asyncio.run(
+        ad.send_clarify("pho_spc_1", "Pick one?", ["Alpha", "Beta"], "clr_1", session_key="agent:main:photon:dm:pho_spc_1")
+    )
+    assert res.success is True
+    assert "clr_1" in awaited
+    txt_calls = [c for c in fake_http.calls if (c.get("json") or {}).get("content", {}).get("type") == "text"]
+    assert len(txt_calls) == 1
+    assert "Alpha" in txt_calls[0]["json"]["content"]["text"]
+
+    # 2. Poll succeeds -> caches options so inbound poll.vote resolves to choice text
+    poll_fail["flag"] = False
+    res2 = asyncio.run(
+        ad.send_clarify("pho_spc_1", "Pick again?", ["Red", "Blue"], "clr_2", session_key="agent:main:photon:dm:pho_spc_1")
+    )
+    assert res2.success is True
+    assert "clr_2" in awaited
+
+    vote_ev = {
+        "id": "evt_vote_1",
+        "type": "message.received",
+        "data": {
+            "object": {
+                "id": "pho_msg_vote_1",
+                "status": "received",
+                "parentMessageId": "pho_msg_poll_1",
+                "sentBy": {"id": "pho_usr_human", "kind": "human", "handle": "+14072057374"},
+                "receivedBy": {"id": "pho_usr_agent", "kind": "agent", "handle": "+16283166196"},
+                "space": {"id": "pho_spc_1", "kind": "direct"},
+                "content": {"type": "poll.vote", "optionIds": ["opt_2"]},
+            }
+        },
+    }
+    asyncio.run(ad._handle_event(vote_ev))
+    assert len(received) == 1
+    assert received[0].text == "Blue"
+
+
+def test_v2_inbound_reactions_and_richlink_suppression(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr("plugins.platforms.photon.v2_adapter.get_hermes_home", lambda: tmp_path)
+    monkeypatch.setenv("PHOTON_PROJECT_ID", "pho_prj_01m9hskfzpexzvk7n0px6gqp83")
+    monkeypatch.setenv("PHOTON_API_KEY", "pho_sk_test_key")
+
+    ad = v2_adapter.PhotonV2Adapter(PlatformConfig(enabled=True))
+    received: list[Any] = []
+    hook_events: list[dict[str, Any]] = []
+
+    async def _capture(ev):
+        received.append(ev)
+
+    async def _capture_hook(ctx):
+        hook_events.append(ctx)
+
+    ad.set_message_handler(_capture)
+    ad.set_reaction_handler(_capture_hook)
+    ad._remember_sent_id("pho_msg_ours")
+    ad._cache_msg_text("pho_msg_ours", "Our prior reply")
+
+    def _respond(call: dict[str, Any]) -> _FakeResp:
+        url = call["url"]
+        if url.endswith("/attachments/pho_att_preview"):
+            return _FakeResp(200, {"id": "pho_att_preview", "filename": "preview.pluginPayloadAttachment", "contentType": "image/png"})
+        return _FakeResp(202, {})
+
+    ad._http = _FakeHttp(_respond)  # type: ignore[assignment]
+
+    def _mk(mid: str, content: dict[str, Any], parent: str | None = None) -> dict[str, Any]:
+        obj: dict[str, Any] = {
+            "id": mid,
+            "status": "received",
+            "sentBy": {"id": "pho_usr_h", "kind": "human", "handle": "+14072057374"},
+            "receivedBy": {"id": "pho_usr_a", "kind": "agent", "handle": "+16283166196"},
+            "space": {"id": "pho_spc_1", "kind": "direct"},
+            "content": content,
+        }
+        if parent:
+            obj["parentMessageId"] = parent
+        return {"id": f"evt_{mid}", "type": "message.received", "data": {"object": obj}}
+
+    # Reaction to someone else's message -> fires hook, does NOT trigger LLM turn
+    asyncio.run(ad._handle_event(_mk("pho_m_r1", {"type": "reaction", "reaction": "😂"}, parent="pho_msg_other")))
+    assert len(hook_events) == 1 and hook_events[0]["event_name"] == "reaction:added"
+    assert len(received) == 0
+
+    # Reaction to OUR sent message -> fires hook AND forwards with reply_to_is_own_message=True
+    asyncio.run(ad._handle_event(_mk("pho_m_r2", {"type": "reaction", "reaction": "❤️"}, parent="pho_msg_ours")))
+    assert len(hook_events) == 2
+    assert len(received) == 1
+    assert received[0].text == "reaction:added:❤️"
+    assert received[0].reply_to_is_own_message is True
+    assert received[0].reply_to_text == "Our prior reply"
+
+    # URL message followed by .pluginPayloadAttachment preview -> preview suppressed
+    asyncio.run(ad._handle_event(_mk("pho_m_u1", {"type": "text", "format": "plain", "text": "check https://example.com"})))
+    asyncio.run(ad._handle_event(_mk("pho_m_u2", {"type": "attachment", "attachmentId": "pho_att_preview"})))
+    assert len(received) == 2  # reaction + URL text; preview dropped
+
+
+def test_v2_standalone_send_accepts_media_tuples_and_target_ref_syntax(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr("plugins.platforms.photon.v2_adapter.get_hermes_home", lambda: tmp_path)
+    monkeypatch.setenv("PHOTON_PROJECT_ID", "pho_prj_01m9hskfzpexzvk7n0px6gqp83")
+    monkeypatch.setenv("PHOTON_API_KEY", "pho_sk_test_key")
+
+    v2_adapter._save_space_meta({"pho_spc_11319d7rmaha2a06gzw2vv52va": "pho_usr_agent"}, {"pho_spc_11319d7rmaha2a06gzw2vv52va": "direct"})
+    note = tmp_path / "brief.m4a"
+    note.write_bytes(b"AUDIO")
+    secret = tmp_path / ".env"
+    secret.write_text("SECRET=1", encoding="utf-8")
+
+    fake_http = _FakeHttp(
+        lambda c: _FakeResp(201, {"id": "pho_att_1"}) if c["url"].endswith("/attachments") else _FakeResp(202, {"id": "pho_msg_1"})
+    )
+
+    async def _ensure_fake(self):
+        return fake_http
+
+    monkeypatch.setattr(v2_adapter.PhotonV2Adapter, "_ensure_http", _ensure_fake)
+    res = asyncio.run(
+        v2_adapter.standalone_send_v2(
+            PlatformConfig(enabled=True),
+            "pho_spc_11319d7rmaha2a06gzw2vv52va",
+            "Morning brief",
+            media_files=[(str(note), True), (str(secret), False)],
+        )
+    )
+    assert res["success"] is True
+    # Only brief.m4a uploaded as voice; .env was refused by validate_media_delivery_path
+    uploads = [c for c in fake_http.calls if c["url"].endswith("/attachments")]
+    assert len(uploads) == 1
+    voice_msgs = [c for c in fake_http.calls if (c.get("json") or {}).get("content", {}).get("type") == "voice"]
+    assert len(voice_msgs) == 1
+
+    # pho_spc_... target syntax passes validation
+    assert photon_adapter._SEND_DM_GUID_RE.match("pho_spc_11319d7rmaha2a06gzw2vv52va") is not None
+    assert photon_adapter._SEND_DM_GUID_RE.match("any;-;+14072057374") is not None
+

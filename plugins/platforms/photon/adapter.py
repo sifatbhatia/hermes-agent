@@ -1850,7 +1850,7 @@ async def _standalone_send(
 
 # -- Plugin entry point ----------------------------------------------------------
 
-_SEND_DM_GUID_RE = re.compile(r"^any;-;\+\d{6,}$")  # mirrors PhotonAdapter._DM_CHAT_GUID_RE
+_SEND_DM_GUID_RE = re.compile(r"^(?:any;-;\+\d{6,}|pho_spc_[0-7][0-9a-hjkmnp-tv-z]{25})$")
 
 
 def _build_adapter(cfg: PlatformConfig) -> BasePlatformAdapter:

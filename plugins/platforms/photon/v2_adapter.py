@@ -59,6 +59,7 @@ from gateway.platforms.base import (
     cache_audio_from_bytes,
     cache_document_from_bytes,
     cache_image_from_bytes,
+    cache_image_from_url,
 )
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.platforms.helpers import (
@@ -78,6 +79,9 @@ _MAX_MESSAGE_LENGTH = 8000
 _DEDUP_MAX_SIZE = 4000
 _DEDUP_WINDOW_SECONDS = 48 * 3600
 _TYPING_COOLDOWN_SECONDS = 4.5
+_RICHLINK_PREVIEW_SUPPRESS_SECONDS = 30.0
+_RICHLINK_PREVIEW_SUFFIX = ".pluginpayloadattachment"
+_URL_RE = re.compile(r"https?://[^\s)'\"<>]+", re.IGNORECASE)
 _RETRYABLE_STATUSES = frozenset({408, 429, 502, 503, 504})
 _DEFAULT_MENTION_PATTERNS = [r"(?<![\w@])@?hermes\s+agent\b[,:\-]?", r"(?<![\w@])@?hermes\b[,:\-]?"]
 _IMAGE_EXT_BY_MIME = {
@@ -295,6 +299,8 @@ class PhotonV2Adapter(BasePlatformAdapter):
 
     MAX_MESSAGE_LENGTH = _MAX_MESSAGE_LENGTH
     SUPPORTS_MESSAGE_EDITING = False
+    _OK_EMOJI = "\U0001f44d"
+    _FAIL_EMOJI = "\U0001f44e"
 
     def __init__(self, config: PlatformConfig):
         super().__init__(config, Platform("photon"))
@@ -322,12 +328,16 @@ class PhotonV2Adapter(BasePlatformAdapter):
         self._typing_active: set[str] = set()
         self._sent_message_ids: OrderedDict[str, None] = OrderedDict()
         self._message_text_cache: OrderedDict[str, str] = OrderedDict()
+        self._last_inbound_by_chat: OrderedDict[str, str] = OrderedDict()
+        self._recent_url_by_space: dict[str, float] = {}
+        self._poll_options: OrderedDict[str, dict[str, str]] = OrderedDict()
         self._http: Optional[httpx.AsyncClient] = None
         self._sio: Any = None
         self._deliveries: asyncio.Queue[tuple[dict[str, Any], int]] = asyncio.Queue(maxsize=128)
         self._worker_task: Optional[asyncio.Task[Any]] = None
         self._cursor, self._cursor_saved_at = _load_cursor()
         self._last_queued = self._cursor
+        self._reconnecting_overflow = False
         self._connected = False
 
     def _headers(self, *, idempotency_key: Optional[str] = None, content_type: Optional[str] = None) -> dict[str, str]:
@@ -406,6 +416,31 @@ class PhotonV2Adapter(BasePlatformAdapter):
         while len(self._sent_message_ids) > 2000:
             self._sent_message_ids.popitem(last=False)
 
+    def _remember_inbound_id(self, space_id: str, msg_id: str) -> None:
+        if not (space_id and msg_id):
+            return
+        self._last_inbound_by_chat[space_id] = msg_id
+        self._last_inbound_by_chat.move_to_end(space_id)
+        while len(self._last_inbound_by_chat) > 256:
+            self._last_inbound_by_chat.popitem(last=False)
+
+    def _remember_poll_options(self, msg_id: str, options: dict[str, str]) -> None:
+        if not (msg_id and options):
+            return
+        self._poll_options[msg_id] = options
+        self._poll_options.move_to_end(msg_id)
+        while len(self._poll_options) > 128:
+            self._poll_options.popitem(last=False)
+
+    def _is_recent_richlink_preview(self, space_id: str, filename: str) -> bool:
+        if _RICHLINK_PREVIEW_SUFFIX not in (filename or "").lower():
+            return False
+        last = self._recent_url_by_space.get(space_id)
+        if last is None or (time.monotonic() - last) > _RICHLINK_PREVIEW_SUPPRESS_SECONDS:
+            self._recent_url_by_space.pop(space_id, None)
+            return False
+        return True
+
     def _remember_space(self, space_id: str, sender_id: str, kind: Optional[str] = None) -> None:
         changed = False
         if space_id and sender_id and self._space_senders.get(space_id) != sender_id:
@@ -415,8 +450,14 @@ class PhotonV2Adapter(BasePlatformAdapter):
             self._space_kinds[space_id] = kind
             changed = True
         if changed:
-            with contextlib.suppress(OSError):
-                _save_space_meta(self._space_senders, self._space_kinds)
+            senders_snap = dict(self._space_senders)
+            kinds_snap = dict(self._space_kinds)
+            try:
+                loop = asyncio.get_running_loop()
+                loop.create_task(asyncio.to_thread(_save_space_meta, senders_snap, kinds_snap))
+            except RuntimeError:
+                with contextlib.suppress(OSError):
+                    _save_space_meta(senders_snap, kinds_snap)
 
     async def connect(self, *, is_reconnect: bool = False) -> bool:
         if not (self._project_id and self._api_key):
@@ -425,16 +466,21 @@ class PhotonV2Adapter(BasePlatformAdapter):
         if not check_v2_requirements():
             return False
 
+        if not self._acquire_platform_lock("photon-v2-project", f"{self._api_origin}|{self._project_id}", "Photon 2.0 project"):
+            return False
+
         try:
             resp = await self._request_with_retry("GET", f"/projects/{self._project_id}")
             if resp.status_code >= 400:
                 _, summary = _api_error_info(resp)
                 logger.error("[photon-v2] Project auth check failed: %s", summary)
+                await self.disconnect()
                 return False
             proj = resp.json() or {}
             logger.info("[photon-v2] Authenticated to project %r (%s)", proj.get("name"), self._project_id)
         except Exception as exc:
             logger.error("[photon-v2] Project connectivity check failed: %s", exc)
+            await self.disconnect()
             return False
 
         if self._cursor > 0 and self._cursor_saved_at > 0 and (time.time() - self._cursor_saved_at) > 7 * 86400:
@@ -448,6 +494,9 @@ class PhotonV2Adapter(BasePlatformAdapter):
         @sio.event
         async def connect():
             ack_ev = asyncio.Event()
+            # Reset queued watermark to durable cursor so replayed events after a reconnect aren't skipped.
+            self._last_queued = self._cursor
+            self._reconnecting_overflow = False
 
             def _on_sub(result: Any) -> None:
                 if not isinstance(result, dict) or not result.get("ok"):
@@ -488,7 +537,7 @@ class PhotonV2Adapter(BasePlatformAdapter):
 
         @sio.on("delivery")
         def _on_delivery(event: Any, metadata: Any = None) -> None:
-            if not isinstance(event, dict):
+            if not isinstance(event, dict) or self._reconnecting_overflow:
                 return
             seq = int((metadata or {}).get("seq") or 0) if isinstance(metadata, dict) else 0
             if seq and seq <= self._last_queued:
@@ -498,7 +547,10 @@ class PhotonV2Adapter(BasePlatformAdapter):
                 if seq:
                     self._last_queued = seq
             except asyncio.QueueFull:
-                logger.warning("[photon-v2] Delivery queue full; dropping to reconnect from cursor %d", self._cursor)
+                self._reconnecting_overflow = True
+                logger.warning("[photon-v2] Delivery queue full; reconnecting stream from cursor %d", self._cursor)
+                with contextlib.suppress(RuntimeError):
+                    asyncio.get_running_loop().create_task(sio.disconnect())
 
         @sio.on("delivery_error")
         def _on_delivery_error(error: Any) -> None:
@@ -548,6 +600,7 @@ class PhotonV2Adapter(BasePlatformAdapter):
             with contextlib.suppress(Exception):
                 await self._http.aclose()
             self._http = None
+        self._release_platform_lock()
 
     async def _delivery_worker(self) -> None:
         while self._running:
@@ -561,7 +614,7 @@ class PhotonV2Adapter(BasePlatformAdapter):
             if seq and seq > self._cursor:
                 self._cursor = seq
                 with contextlib.suppress(OSError):
-                    _save_cursor(seq)
+                    await asyncio.to_thread(_save_cursor, seq)
 
     async def _fetch_attachment_meta(self, attachment_id: str) -> tuple[str, str]:
         """Return ``(filename, content_type)`` from `GET /attachments/{id}` (best-effort)."""
@@ -580,15 +633,20 @@ class PhotonV2Adapter(BasePlatformAdapter):
         self,
         attachment_id: str,
         *,
+        space_id: str = "",
         filename: str = "",
         mime: str = "",
         is_voice: bool = False,
-    ) -> tuple[Optional[str], str, str]:
-        """Download attachment bytes into Hermes media cache. Returns ``(cached_path, mime, filename)``."""
+    ) -> tuple[Optional[str], str, str, bool]:
+        """Download attachment bytes into Hermes media cache. Returns ``(cached_path, mime, filename, suppressed)``."""
         if not filename or not mime:
             meta_name, meta_mime = await self._fetch_attachment_meta(attachment_id)
             filename = filename or meta_name
             mime = mime or meta_mime
+
+        if space_id and self._is_recent_richlink_preview(space_id, filename):
+            logger.debug("[photon-v2] suppressing rich-link preview attachment: %s", filename)
+            return None, mime or "application/octet-stream", filename, True
 
         for attempt in range(4):
             try:
@@ -600,18 +658,27 @@ class PhotonV2Adapter(BasePlatformAdapter):
                 if resp.status_code == 200 and resp.content:
                     ctype = (resp.headers.get("content-type") or mime or "application/octet-stream").split(";")[0].strip()
                     fname = filename or _filename_from_disposition(resp.headers.get("content-disposition")) or f"attachment-{attachment_id[-8:]}"
-                    cached = _cache_downloaded_attachment(resp.content, mime=ctype, name=fname, is_voice=is_voice)
-                    return cached, ctype, fname
+                    if space_id and self._is_recent_richlink_preview(space_id, fname):
+                        logger.debug("[photon-v2] suppressing rich-link preview attachment: %s", fname)
+                        return None, ctype, fname, True
+                    cached = await asyncio.to_thread(
+                        _cache_downloaded_attachment,
+                        resp.content,
+                        mime=ctype,
+                        name=fname,
+                        is_voice=is_voice,
+                    )
+                    return cached, ctype, fname, False
                 code, summary = _api_error_info(resp)
                 if (resp.status_code in (202, 409, 425, 503) or code == "ATTACHMENT_NOT_READY") and attempt < 3:
                     await asyncio.sleep(_retry_delay_seconds(resp, attempt))
                     continue
                 logger.warning("[photon-v2] Attachment download %s failed: %s", attachment_id, summary)
-                return None, mime or "application/octet-stream", filename
+                return None, mime or "application/octet-stream", filename, False
             except Exception as exc:
                 logger.warning("[photon-v2] Attachment download %s error: %s", attachment_id, exc)
-                return None, mime or "application/octet-stream", filename
-        return None, mime or "application/octet-stream", filename
+                return None, mime or "application/octet-stream", filename, False
+        return None, mime or "application/octet-stream", filename, False
 
     async def _fetch_reply_context(self, parent_message_id: str) -> Optional[str]:
         if not parent_message_id:
@@ -656,7 +723,13 @@ class PhotonV2Adapter(BasePlatformAdapter):
             return True
         return _normalize_handle(handle) in self._allowed_handles
 
-    async def _extract_content(self, content: Any) -> tuple[str, list[str], list[str], MessageType]:
+    async def _extract_content(
+        self,
+        content: Any,
+        *,
+        space_id: str = "",
+        parent_message_id: Optional[str] = None,
+    ) -> tuple[str, list[str], list[str], MessageType]:
         """Extract ``(text, media_urls, media_types, message_type)`` from a Photon 2.0 content object."""
         if not isinstance(content, dict):
             return "", [], [], MessageType.TEXT
@@ -668,7 +741,7 @@ class PhotonV2Adapter(BasePlatformAdapter):
         if ctype == "message.update":
             inner = content.get("content")
             if isinstance(inner, dict):
-                return await self._extract_content(inner)
+                return await self._extract_content(inner, space_id=space_id, parent_message_id=parent_message_id)
             return "", [], [], MessageType.TEXT
 
         if ctype in ("attachment", "voice", "sticker"):
@@ -677,8 +750,17 @@ class PhotonV2Adapter(BasePlatformAdapter):
             caption_raw = meta.get("caption")
             caption = str(caption_raw.get("text") if isinstance(caption_raw, dict) else (caption_raw or "")).strip()
             is_voice = ctype == "voice"
+            voice_meta = meta.get("voice") if isinstance(meta.get("voice"), dict) else {}
+            transcript = str(voice_meta.get("transcript") or "").strip() if is_voice else ""
+            lead_text = caption or transcript
             if att_id:
-                cached, mime, fname = await self._download_attachment(att_id, is_voice=is_voice)
+                cached, mime, fname, suppressed = await self._download_attachment(
+                    att_id,
+                    space_id=space_id,
+                    is_voice=is_voice,
+                )
+                if suppressed:
+                    return "", [], [], MessageType.TEXT
                 if cached:
                     mtype = MessageType.VOICE if is_voice else (
                         MessageType.PHOTO if (ctype == "sticker" or mime.startswith("image/")) else (
@@ -687,10 +769,10 @@ class PhotonV2Adapter(BasePlatformAdapter):
                             )
                         )
                     )
-                    return caption, [cached], [mime], mtype
-                fallback = caption or (f"[Photon voice note received: {fname or att_id}]" if is_voice else f"[Photon attachment received: {fname or att_id}]")
+                    return lead_text, [cached], [mime], mtype
+                fallback = lead_text or (f"[Photon voice note received: {fname or att_id}]" if is_voice else f"[Photon attachment received: {fname or att_id}]")
                 return fallback, [], [], MessageType.TEXT
-            return caption, [], [], MessageType.TEXT
+            return lead_text, [], [], MessageType.TEXT
 
         if ctype == "group":
             parts = content.get("parts") or []
@@ -699,7 +781,7 @@ class PhotonV2Adapter(BasePlatformAdapter):
             mimes: list[str] = []
             mtype = MessageType.TEXT
             for part in parts:
-                pt, pu, pm, pmt = await self._extract_content(part)
+                pt, pu, pm, pmt = await self._extract_content(part, space_id=space_id, parent_message_id=parent_message_id)
                 if pt:
                     texts.append(pt)
                 urls.extend(pu)
@@ -708,9 +790,11 @@ class PhotonV2Adapter(BasePlatformAdapter):
                     mtype = pmt
             return "\n".join(texts), urls, mimes, mtype
 
-        if ctype == "reaction":
-            emoji = str(content.get("reaction") or "").strip()
-            return (f"reaction:added:{emoji}" if emoji else ""), [], [], MessageType.TEXT
+        if ctype == "poll.vote":
+            raw_ids = content.get("optionIds") if isinstance(content.get("optionIds"), list) else []
+            opt_map = self._poll_options.get(parent_message_id or "") or {}
+            chosen = [opt_map.get(str(oid), str(oid)).strip() for oid in raw_ids if str(oid).strip()]
+            return ", ".join(chosen), [], [], MessageType.TEXT
 
         return "", [], [], MessageType.TEXT
 
@@ -760,23 +844,9 @@ class PhotonV2Adapter(BasePlatformAdapter):
         if ctype in ("typing", "message.read", "message.delete"):
             return
 
-        text, media_urls, media_types, mtype = await self._extract_content(content)
-        if not text.strip() and not media_urls:
-            return
-        if msg_id and text.strip():
-            self._cache_msg_text(msg_id, text.strip())
-
         chat_type = "group" if space_kind == "group" else "dm"
-        if chat_type == "group" and self._require_mention and ctype != "reaction":
-            if not any(pat.search(text or "") for pat in self._mention_patterns):
-                return
-
-        asyncio.create_task(self._mark_space_read(space_id, agent_user_id, msg_id or uuid.uuid4().hex))
-
         parent_id = msg.get("parentMessageId")
         reply_to_id = str(parent_id) if isinstance(parent_id, str) and parent_id else None
-        reply_to_text = await self._fetch_reply_context(reply_to_id) if reply_to_id else None
-
         sender_name = (
             " ".join(x for x in (sent_by.get("firstName"), sent_by.get("lastName")) if isinstance(x, str) and x.strip())
             or str(sent_by.get("displayName") or sender_handle)
@@ -789,6 +859,68 @@ class PhotonV2Adapter(BasePlatformAdapter):
             user_id=sender_handle,
             user_name=sender_name,
         )
+
+        # Reactions: always fan out to BasePlatformAdapter._reaction_handler, and only turn
+        # into a conversation turn when the human reacted to one of OUR sent messages.
+        if ctype == "reaction" and isinstance(content, dict):
+            emoji = str(content.get("reaction") or "").strip()
+            if not emoji:
+                return
+            action = "removed" if str(content.get("action") or "").lower() == "remove" else "added"
+            reaction_handler = getattr(self, "_reaction_handler", None)
+            if reaction_handler is not None:
+                try:
+                    await reaction_handler({
+                        "platform": "photon",
+                        "event_name": f"reaction:{action}",
+                        "reaction": emoji,
+                        "user_id": sender_handle,
+                        "item_user_id": agent_user_id if (reply_to_id and reply_to_id in self._sent_message_ids) else None,
+                        "channel_id": space_id,
+                        "message_ts": reply_to_id or msg_id,
+                        "event_ts": str(msg.get("createdAt") or ""),
+                        "raw_event": event,
+                    })
+                except Exception:
+                    logger.debug("[photon-v2] reaction hook forwarding failed", exc_info=True)
+            if action != "added" or not (reply_to_id and reply_to_id in self._sent_message_ids):
+                return
+            reply_to_text = await self._fetch_reply_context(reply_to_id)
+            ev = MessageEvent(
+                text=f"reaction:added:{emoji}",
+                message_type=MessageType.TEXT,
+                source=source,
+                message_id=msg_id or None,
+                reply_to_message_id=reply_to_id,
+                reply_to_text=reply_to_text,
+                reply_to_is_own_message=True,
+                raw_message=event,
+                timestamp=_parse_iso_ts(msg.get("createdAt")),
+            )
+            await self.handle_message(ev)
+            return
+
+        text, media_urls, media_types, mtype = await self._extract_content(
+            content,
+            space_id=space_id,
+            parent_message_id=reply_to_id,
+        )
+        if not text.strip() and not media_urls:
+            return
+        if msg_id:
+            self._remember_inbound_id(space_id, msg_id)
+        if msg_id and text.strip():
+            self._cache_msg_text(msg_id, text.strip())
+        if text and _URL_RE.search(text):
+            self._recent_url_by_space[space_id] = time.monotonic()
+
+        if chat_type == "group" and self._require_mention and ctype != "poll.vote":
+            if not any(pat.search(text or "") for pat in self._mention_patterns):
+                return
+
+        asyncio.create_task(self._mark_space_read(space_id, agent_user_id, msg_id or uuid.uuid4().hex))
+
+        reply_to_text = await self._fetch_reply_context(reply_to_id) if reply_to_id else None
         ev = MessageEvent(
             text=text,
             message_type=mtype,
@@ -796,6 +928,7 @@ class PhotonV2Adapter(BasePlatformAdapter):
             message_id=msg_id or None,
             reply_to_message_id=reply_to_id,
             reply_to_text=reply_to_text,
+            reply_to_is_own_message=bool(reply_to_id and reply_to_id in self._sent_message_ids),
             media_urls=media_urls,
             media_types=media_types,
             raw_message=event,
@@ -926,14 +1059,24 @@ class PhotonV2Adapter(BasePlatformAdapter):
                 return last
         return last
 
-    async def _upload_attachment(self, file_path: str) -> tuple[Optional[str], Optional[str]]:
+    async def _upload_attachment(
+        self,
+        file_path: str,
+        *,
+        filename_override: Optional[str] = None,
+    ) -> tuple[Optional[str], Optional[str]]:
         """Upload a local file via `multipart/related` `POST /v1/projects/{id}/attachments`."""
-        path = Path(file_path)
-        if not path.is_file():
-            return None, f"File not found: {file_path}"
-        raw = path.read_bytes()
-        mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-        body, ctype = _build_multipart_related(raw, content_type=mime, filename=path.name)
+        safe = self.validate_media_delivery_path(str(file_path))
+        if not safe:
+            return None, f"Refusing unsafe or missing file path: {file_path}"
+        path = Path(safe)
+        try:
+            raw = await asyncio.to_thread(path.read_bytes)
+        except OSError as exc:
+            return None, str(exc)
+        display_name = Path(filename_override).name if filename_override else path.name
+        mime = mimetypes.guess_type(display_name)[0] or mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        body, ctype = _build_multipart_related(raw, content_type=mime, filename=display_name)
         try:
             resp = await self._request_with_retry(
                 "POST",
@@ -959,10 +1102,11 @@ class PhotonV2Adapter(BasePlatformAdapter):
         file_path: str,
         *,
         content_type_tag: str = "attachment",
+        filename_override: Optional[str] = None,
         caption: Optional[str] = None,
         reply_to: Optional[str] = None,
     ) -> SendResult:
-        att_id, err = await self._upload_attachment(file_path)
+        att_id, err = await self._upload_attachment(file_path, filename_override=filename_override)
         if err or not att_id:
             return SendResult(success=False, error=err or "attachment upload failed")
         res = await self._send_content(
@@ -987,6 +1131,12 @@ class PhotonV2Adapter(BasePlatformAdapter):
     async def send_image(self, chat_id: str, image_url: str, caption: Optional[str] = None, reply_to: Optional[str] = None, **kwargs) -> SendResult:
         if Path(image_url).is_file():
             return await self._upload_and_send_file(chat_id, image_url, content_type_tag="attachment", caption=caption, reply_to=reply_to)
+        if image_url.lower().startswith(("http://", "https://")):
+            try:
+                local_path = await cache_image_from_url(image_url)
+                return await self._upload_and_send_file(chat_id, local_path, content_type_tag="attachment", caption=caption, reply_to=reply_to)
+            except Exception:
+                pass
         text = f"{caption}\n{image_url}".strip() if caption else image_url
         return await self.send(chat_id, text, reply_to=reply_to)
 
@@ -996,8 +1146,23 @@ class PhotonV2Adapter(BasePlatformAdapter):
     async def send_video(self, chat_id: str, video_path: str, caption: Optional[str] = None, reply_to: Optional[str] = None, **kwargs) -> SendResult:
         return await self._upload_and_send_file(chat_id, video_path, content_type_tag="attachment", caption=caption, reply_to=reply_to)
 
-    async def send_document(self, chat_id: str, file_path: str, caption: Optional[str] = None, reply_to: Optional[str] = None, **kwargs) -> SendResult:
-        return await self._upload_and_send_file(chat_id, file_path, content_type_tag="attachment", caption=caption, reply_to=reply_to)
+    async def send_document(
+        self,
+        chat_id: str,
+        file_path: str,
+        caption: Optional[str] = None,
+        file_name: Optional[str] = None,
+        reply_to: Optional[str] = None,
+        **kwargs,
+    ) -> SendResult:
+        return await self._upload_and_send_file(
+            chat_id,
+            file_path,
+            content_type_tag="attachment",
+            filename_override=file_name,
+            caption=caption,
+            reply_to=reply_to,
+        )
 
     async def send_sticker(self, chat_id: str, sticker_path: str, reply_to: Optional[str] = None) -> SendResult:
         return await self._upload_and_send_file(chat_id, sticker_path, content_type_tag="sticker", reply_to=reply_to)
@@ -1026,6 +1191,9 @@ class PhotonV2Adapter(BasePlatformAdapter):
             clear_typing=False,
         )
 
+    def _reactions_enabled(self) -> bool:
+        return _get_scoped_secret("PHOTON_REACTIONS", "false").strip().lower() in {"true", "1", "yes", "on"}
+
     async def send_reaction(self, chat_id: str, message_id: str, emoji: str) -> SendResult:
         """Send a reaction via `SendReactionContent` (`parentMessageId` required; gracefully reports unsupported on Beta)."""
         if not (message_id and emoji):
@@ -1037,6 +1205,34 @@ class PhotonV2Adapter(BasePlatformAdapter):
             force_parent=True,
         )
 
+    async def _add_reaction(self, chat_id: str, message_id: str, emoji: str) -> bool:
+        res = await self.send_reaction(chat_id, message_id, emoji)
+        return res.success
+
+    async def _remove_reaction(self, chat_id: str, message_id: str) -> bool:
+        # Photon 2.0 Beta SendReactionContent has no reaction-remove action yet (`action: {not: {}}`).
+        return False
+
+    async def add_reaction(self, chat_id: str, emoji: str, message_id: Optional[str] = None) -> dict[str, Any]:
+        target = message_id or self._last_inbound_by_chat.get(chat_id)
+        if not target:
+            return {"success": False, "error": "no message to react to — pass message_id"}
+        res = await self.send_reaction(chat_id, target, emoji)
+        if not res.success:
+            return {"success": False, "error": res.error or "reaction failed"}
+        return {"success": True, "message_id": target}
+
+    async def remove_reaction(self, chat_id: str, message_id: Optional[str] = None) -> dict[str, Any]:
+        return {"success": False, "error": "Photon 2.0 Beta does not support retracting reactions yet"}
+
+    async def on_processing_start(self, event: MessageEvent) -> None:
+        if not self._reactions_enabled():
+            return
+        chat_id = getattr(event.source, "chat_id", None)
+        message_id = getattr(event, "message_id", None)
+        if chat_id and message_id:
+            await self._add_reaction(chat_id, message_id, "\U0001f440")
+
     async def send_profile_share(self, chat_id: str) -> SendResult:
         """Share the agent's iMessage contact profile (`SendProfileContent`)."""
         return await self._send_content(chat_id, {"type": "profile"})
@@ -1045,27 +1241,32 @@ class PhotonV2Adapter(BasePlatformAdapter):
         self,
         chat_id: str,
         question: str,
-        choices: Optional[list[str]],
+        choices: Optional[list],
         clarify_id: str,
+        session_key: str = "",
         metadata: Optional[dict[str, Any]] = None,
     ) -> SendResult:
-        """Try native `SendPollContent` when choices are given; fall back cleanly to numbered iMessage text."""
+        """Try native `SendPollContent` when choices are given; fall back to base numbered text + text capture."""
         clean_choices = [str(c).strip() for c in (choices or []) if str(c).strip()]
-        if clean_choices:
-            poll_res = await self._send_content(
-                chat_id,
-                {
-                    "type": "poll",
-                    "question": question.strip() or "Choose an option",
-                    "options": [{"id": f"opt_{i}", "text": c} for i, c in enumerate(clean_choices, 1)],
-                },
-            )
-            if poll_res.success:
-                return poll_res
-        lines = [question.strip()]
-        for i, c in enumerate(clean_choices, 1):
-            lines.append(f"{i}. {c}")
-        return await self.send(chat_id, "\n".join(lines))
+        if not clean_choices:
+            return await super().send_clarify(chat_id, question, choices, clarify_id, session_key, metadata)
+        from approval.clarify_gateway import mark_awaiting_text
+
+        mark_awaiting_text(clarify_id)
+        opt_items = [{"id": f"opt_{i}", "text": c} for i, c in enumerate(clean_choices, 1)]
+        poll_res = await self._send_content(
+            chat_id,
+            {
+                "type": "poll",
+                "question": (question or "").strip() or "Choose an option",
+                "options": opt_items,
+            },
+        )
+        if poll_res.success:
+            if poll_res.message_id:
+                self._remember_poll_options(poll_res.message_id, {o["id"]: o["text"] for o in opt_items})
+            return poll_res
+        return await super().send_clarify(chat_id, question, clean_choices, clarify_id, session_key, metadata)
 
     async def get_chat_info(self, chat_id: str) -> dict[str, Any]:
         if chat_id.startswith("pho_spc_"):
@@ -1085,7 +1286,7 @@ async def standalone_send_v2(
     chat_id: str,
     message: str,
     *,
-    media_files: Optional[list[str]] = None,
+    media_files: Optional[list[Any]] = None,
 ) -> dict[str, Any]:
     """Out-of-process Photon 2.0 send for cron & `hermes send` (zero sidecar required)."""
     adapter = PhotonV2Adapter(pconfig)
@@ -1096,15 +1297,22 @@ async def standalone_send_v2(
             if not res.success:
                 return send_error(res.error or "Photon v2 send failed")
             last_id = res.message_id
-        for path in media_files or []:
-            p = Path(str(path))
-            mime = (mimetypes.guess_type(p.name)[0] or "").lower()
-            if mime.startswith("audio/"):
-                res = await adapter.send_voice(chat_id, str(path))
+        for item in media_files or []:
+            if isinstance(item, (tuple, list)) and len(item) >= 2:
+                raw_path, is_voice = item[0], bool(item[1])
             else:
-                res = await adapter.send_document(chat_id, str(path))
+                raw_path, is_voice = item, False
+            safe_path = BasePlatformAdapter.validate_media_delivery_path(str(raw_path))
+            if not safe_path:
+                logger.warning("[photon-v2] standalone send skipping unsafe or missing path")
+                continue
+            mime = (mimetypes.guess_type(Path(safe_path).name)[0] or "").lower()
+            if is_voice or mime.startswith("audio/"):
+                res = await adapter.send_voice(chat_id, safe_path)
+            else:
+                res = await adapter.send_document(chat_id, safe_path)
             if not res.success:
-                return send_error(res.error or f"Photon v2 media send failed for {path}")
+                return send_error(res.error or f"Photon v2 media send failed for {safe_path}")
             last_id = res.message_id or last_id
         return {"success": True, "message_id": last_id}
     finally:
