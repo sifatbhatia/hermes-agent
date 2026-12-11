@@ -47,6 +47,9 @@ _EXTRA_MIME: dict[str, str] = {
     ".gif": "image/gif",
     ".svg": "image/svg+xml",
     ".bmp": "image/bmp",
+    ".heic": "image/heic",
+    ".heif": "image/heif",
+    ".avif": "image/avif",
     ".mp3": "audio/mpeg",
     ".wav": "audio/wav",
     ".ogg": "audio/ogg",
@@ -55,10 +58,29 @@ _EXTRA_MIME: dict[str, str] = {
     ".flac": "audio/flac",
     ".mp4": "video/mp4",
     ".webm": "video/webm",
+    ".mov": "video/quicktime",
+    ".mkv": "video/x-matroska",
     ".pdf": "application/pdf",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".doc": "application/msword",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".xls": "application/vnd.ms-excel",
+    ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    ".csv": "text/csv",
+    ".txt": "text/plain",
+    ".md": "text/markdown",
+    ".json": "application/json",
+    ".yaml": "application/yaml",
+    ".yml": "application/yaml",
+    ".xml": "application/xml",
+    ".zip": "application/zip",
+    ".tar": "application/x-tar",
+    ".gz": "application/gzip",
+    ".7z": "application/x-7z-compressed",
+    ".rar": "application/vnd.rar",
 }
 
-_IMAGE_EXTS = {".webp", ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".svg"}
+_IMAGE_EXTS = {".webp", ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".svg", ".heic", ".heif", ".avif"}
 _AUDIO_EXTS = {".mp3", ".wav", ".ogg", ".opus", ".m4a", ".flac"}
 
 
@@ -159,12 +181,20 @@ class MediaRegistry:
                 self._save_locked()
         ext = p.suffix.lower()
         kind = "image" if ext in _IMAGE_EXTS else ("audio" if ext in _AUDIO_EXTS else "file")
+        mime = _mime_for(p)
+        try:
+            size = p.stat().st_size
+        except OSError:
+            size = -1
+        frange_url = f"frange-media:{mid}?n={quote(p.name)}&t={quote(mime)}&s={size}"
         return {
             "id": mid,
             "apiPath": f"/api/media/{quote(mid)}",
-            "frangeUrl": f"frange-media:{mid}",
+            "frangeUrl": frange_url,
             "name": p.name,
             "kind": kind,
+            "mime": mime,
+            "size": str(size),
         }
 
     def resolve(self, media_id: str) -> Path | None:

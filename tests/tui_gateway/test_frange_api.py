@@ -217,3 +217,92 @@ def test_frange_media_routes_nonblocking_webp_dedup_range_and_uploads(tmp_path: 
     assert len(seen_events) == 1 and seen_events[0]["id"] == "evt_edge_1"
     hub.close()
 
+
+
+def test_media_registry_emits_full_metadata_urls(tmp_path: Path, monkeypatch):
+    """frange-media: URLs must carry ?n=&t=&s= so clients render inline (regression: bare ids
+    defaulted to application/octet-stream and every image/audio fell through to a file chip)."""
+    from urllib.parse import parse_qs, urlparse
+    from tui_gateway.frange import routes_media
+
+    reg = routes_media.MediaRegistry(path=tmp_path / "media-registry.json")
+    monkeypatch.setattr(routes_media, "is_allowed_media_path", lambda p: p.is_file())
+
+    cases = {
+        "photo.png": ("image/png", "image"),
+        "voice.m4a": ("audio/mp4", "audio"),
+        "clip.mov": ("video/quicktime", "file"),
+        "spec.pdf": ("application/pdf", "file"),
+        "report.docx": ("application/vnd.openxmlformats-officedocument.wordprocessingml.document", "file"),
+        "archive.zip": ("application/zip", "file"),
+    }
+    for fname, (expected_mime, expected_kind) in cases.items():
+        f = tmp_path / fname
+        f.write_bytes(b"x" * 100)
+        entry = reg.register(str(f))
+        assert entry is not None, fname
+        assert entry["kind"] == expected_kind, fname
+        url = entry["frangeUrl"]
+        assert url.startswith("frange-media:"), url
+        qs = parse_qs(urlparse(url.replace("frange-media:", "https://x/")).query)
+        assert qs.get("t", [None])[0] == expected_mime, (fname, url)
+        assert qs.get("n", [None])[0] == fname, (fname, url)
+        assert qs.get("s", [None])[0] == "100", (fname, url)
+
+
+def test_rewrite_agent_media_links_carry_metadata(tmp_path: Path, monkeypatch):
+    from tui_gateway.frange import routes_media
+
+    reg = routes_media.MediaRegistry(path=tmp_path / "media-registry.json")
+    monkeypatch.setattr(routes_media, "_MEDIA", reg)
+    monkeypatch.setattr(routes_media, "is_allowed_media_path", lambda p: p.is_file())
+
+    img = tmp_path / "out.png"
+    img.write_bytes(b"png-bytes")
+    out = routes_media.rewrite_agent_media(f"Here you go:\nMEDIA:{img}\n")
+    assert f"![out.png](frange-media:" in out
+    assert "t=image" in out and "n=out.png" in out and "s=" in out
+
+    doc = tmp_path / "notes.pdf"
+    doc.write_bytes(b"pdf-bytes")
+    out2 = routes_media.rewrite_agent_media(f"MEDIA:{doc}\n")
+    assert "[notes.pdf](frange-media:" in out2 and "t=application" in out2
+
+
+def test_clean_user_message_projects_sent_media_markdown(tmp_path: Path, monkeypatch):
+    """Sent attachments must surface as frange-media markdown in user messages (both directions)."""
+    from tui_gateway.frange import routes_media, routes_threads
+
+    reg = routes_media.MediaRegistry(path=tmp_path / "media-registry.json")
+    monkeypatch.setattr(routes_media, "_MEDIA", reg)
+    monkeypatch.setattr(routes_media, "is_allowed_media_path", lambda p: p.is_file())
+
+    img = tmp_path / "shot.png"
+    img.write_bytes(b"img")
+    pdf = tmp_path / "contract.pdf"
+    pdf.write_bytes(b"pdf")
+
+    # [Image attached at: <path>]
+    out = routes_threads._clean_user_message(f"look at this\n[Image attached at: {img}]\n[screenshot]")
+    assert "![shot.png](frange-media:" in out, out
+    assert "[screenshot]" not in out and "Image attached at" not in out
+
+    # [User attached image: x] (saved at <path>)
+    out2 = routes_threads._clean_user_message(f"[User attached image: shot.png] (saved at {img})")
+    assert "![shot.png](frange-media:" in out2, out2
+
+    # Standalone @file: ref
+    out3 = routes_threads._clean_user_message(f"review please\n@file:{pdf}")
+    assert "[contract.pdf](frange-media:" in out3, out3
+
+    # Attached Context block: refs extracted, content dump dropped
+    ctx = f"hi\n\n--- Attached Context ---\n@file:{pdf} (123 tokens)\n<full file contents dumped here>\nmore junk"
+    out4 = routes_threads._clean_user_message(ctx)
+    assert "[contract.pdf](frange-media:" in out4, out4
+    assert "full file contents" not in out4 and "Attached Context" not in out4
+
+    # Missing file falls back to plain chip text, no frange-media link
+    gone = str(tmp_path / "gone.png")
+    out5 = routes_threads._clean_user_message(f"[User attached image: gone.png] (saved at {gone})")
+    assert "frange-media:" not in out5
+    assert "[User attached image: gone.png]" in out5

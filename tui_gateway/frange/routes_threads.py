@@ -75,8 +75,10 @@ _STEER_WRAPPER_RE = re.compile(
     re.DOTALL,
 )
 _IMAGE_ATTACHED_AT_RE = re.compile(r"^\s*\[Image attached at:\s*(.+?)\]\s*$")
-_USER_IMAGE_SAVED_RE = re.compile(r"^\s*(\[User attached image:\s*[^\]]+\])\s*\(saved at\s+[^)]+\)\s*$")
+_USER_IMAGE_SAVED_RE = re.compile(r"^\s*\[User attached image:\s*([^\]]+)\]\s*\(saved at\s+([^)]+)\)\s*$")
 _COMPANION_NOTE_RE = re.compile(r"\n*\[Companion app\][^\n]*")
+_ATTACHED_CONTEXT_RE = re.compile(r"\n*---\s*Attached Context\s*---\s*\n?", re.IGNORECASE)
+_FILE_REF_RE = re.compile(r"^@file:(.+?)(?:\s+[(—]|$)")
 
 
 def is_browser_tool(name: str | None) -> bool:
@@ -332,13 +334,25 @@ def _machinery_summary(kind: str | None, text: str, display_text: Any) -> str:
     return _first_line_summary(text) or "Background notice"
 
 
+def _media_markdown_for_path(raw_path: str) -> str | None:
+    """Register a user-attached local path and return `frange-media:` markdown, or None."""
+    reg = register_media_path(raw_path)
+    if not reg:
+        return None
+    if reg["kind"] == "image":
+        return f"![{reg['name']}]({reg['frangeUrl']})"
+    return f"[{reg['name']}]({reg['frangeUrl']})"
+
+
 def _clean_user_message(text: str) -> str:
     """Clean internal gateway metadata from stored user messages before sending to Interfrange UI.
 
     Strips `[Companion app]` notes, unwraps mid-turn `[OUT-OF-BAND USER MESSAGE]` steer wrappers,
-    strips gateway `[Day YYYY-MM-DD HH:MM:SS TZ]` timestamp prefixes, and converts raw
-    `[Image attached at: C:\\...\\file.png]` (+ trailing `[screenshot]` / duplicate filename lines)
-    into `[User attached image: file.png]` so all three apps render clean attachment chips.
+    strips gateway `[Day YYYY-MM-DD HH:MM:SS TZ]` timestamp prefixes, and converts raw attachment
+    markers (`[Image attached at: …]`, `[User attached image: …] (saved at …)`, and the
+    `--- Attached Context ---` `@file:` refs) into `frange-media:` markdown so all three apps
+    render real inline media and openable document cards. Falls back to the plain
+    `[User attached image: file.png]` chip text when the file no longer exists on disk.
     """
     s = _COMPANION_NOTE_RE.sub("", text or "")
     m_steer = _STEER_WRAPPER_RE.match(s)
@@ -351,26 +365,56 @@ def _clean_user_message(text: str) -> str:
         if s == prev:
             break
 
+    # Split off the Attached Context tail: extract `@file:` refs, drop the content dump.
+    context_refs: list[str] = []
+    m_ctx = _ATTACHED_CONTEXT_RE.search(s)
+    if m_ctx:
+        context_blob = s[m_ctx.end():]
+        s = s[: m_ctx.start()]
+        for line in context_blob.splitlines():
+            m_ref = _FILE_REF_RE.match(line.strip())
+            if m_ref:
+                context_refs.append(m_ref.group(1).strip())
+
     out_lines: list[str] = []
     attached_names: set[str] = set()
+    media_lines: list[str] = []
     for raw_line in s.splitlines():
         m_img_at = _IMAGE_ATTACHED_AT_RE.match(raw_line)
         if m_img_at:
             raw_path = m_img_at.group(1).strip()
             fname = Path(raw_path.replace("\\", "/")).name or "image.png"
             attached_names.add(fname.lower())
-            out_lines.append(f"[User attached image: {fname}]")
+            media_lines.append(_media_markdown_for_path(raw_path) or f"[User attached image: {fname}]")
             continue
         m_saved = _USER_IMAGE_SAVED_RE.match(raw_line)
         if m_saved:
-            out_lines.append(m_saved.group(1))
+            fname, saved_path = m_saved.group(1).strip(), m_saved.group(2).strip()
+            attached_names.add(fname.lower())
+            media_lines.append(_media_markdown_for_path(saved_path) or f"[User attached image: {fname}]")
+            continue
+        m_file_ref = _FILE_REF_RE.match(raw_line.strip())
+        if m_file_ref:
+            ref_path = m_file_ref.group(1).strip()
+            fname = Path(ref_path.replace("\\", "/")).name or ref_path
+            attached_names.add(fname.lower())
+            media_lines.append(_media_markdown_for_path(ref_path) or f"[User attached file: {fname}]")
             continue
         stripped = raw_line.strip()
         if attached_names and stripped.lower() in ("[screenshot]", "[image]", *attached_names):
             continue
         out_lines.append(raw_line)
 
-    return "\n".join(out_lines).strip()
+    for ref in context_refs:
+        fname = Path(ref.replace("\\", "/")).name or ref
+        md = _media_markdown_for_path(ref)
+        media_lines.append(md if md is not None else f"[User attached file: {fname}]")
+
+    body = "\n".join(out_lines).strip()
+    media_block = "\n".join(media_lines).strip()
+    if media_block:
+        return f"{body}\n{media_block}".strip() if body else media_block
+    return body
 
 
 def to_agui_messages(rows: list[dict[str, Any]], session_id: str, *, lazy_tools: bool = False) -> list[dict[str, Any]]:
