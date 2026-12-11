@@ -458,10 +458,15 @@ class CronAction(WireEnum):
     remove = "remove"
     pause = "pause"
     resume = "resume"
+    get = "get"
+    update = "update"
+    duplicate = "duplicate"
+    run = "run"
 
 
 class CronManageParams(Params):
     action: CronAction = CronAction.list
+    #: Job reference for get/update/duplicate/run/remove/pause/resume: a job id or exact name.
     name: str | None = None
     include_disabled: bool | str | None = None
     schedule: str | None = None
@@ -469,6 +474,10 @@ class CronManageParams(Params):
     repeat: int | str | None = None
     continuity: bool | str | None = None
     deliver: str | None = None
+    #: duplicate: name for the copy (default "<name> copy").
+    new_name: str | None = None
+    #: run: transient per-fire context appended to the stored prompt, never persisted.
+    extra_prompt: str | None = None
     profile: str | None = None
 
 
@@ -480,6 +489,8 @@ class CronJobRow(_Open):
     skill: str | None = None
     skills: list[str] = Field(default_factory=list)
     prompt_preview: str = ""
+    #: Full untruncated prompt — present on ``get``/``duplicate``/``update`` detail rows.
+    prompt: str | None = None
     model: str | None = None
     provider: str | None = None
     base_url: str | None = None
@@ -543,7 +554,10 @@ class CronManageResult(_Open):
 
 
 method("cron.manage", params=CronManageParams, result=CronManageResult,
-       doc="List/add/remove/pause/resume cron jobs in the (optionally profile-scoped) cron store.")
+       doc="List/add/remove/pause/resume/get/update/duplicate/run cron jobs in the (optionally "
+           "profile-scoped) cron store. ``get`` returns the full prompt, unlike list previews; "
+           "``run`` fires the job immediately in the background. When ``profile`` is given the "
+           "store resolves to that profile's home and the result carries ``scoped``.")
 
 
 # ── browser.manage ────────────────────────────────────────────────────────────────────────────

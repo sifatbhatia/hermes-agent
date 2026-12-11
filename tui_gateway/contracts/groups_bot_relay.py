@@ -368,6 +368,25 @@ method("groups.log", params=GroupsLogParams, result=GroupsLogResult,
        doc="A monotonic room-log delta after since_seq, bounded by count and page bytes.")
 
 
+class GroupsReactParams(RoomParams):
+    """One tapback-style reaction on a room event. ``emoji`` empty retracts the actor's reaction
+    on the target. ``event_id`` is the idempotency key; omitted, the server mints a fresh one
+    (re-applying a reaction after retracting it is a new event, never a replay of the first)."""
+
+    target_event_id: str = Field(min_length=1)
+    emoji: str = Field(default="", max_length=64)
+    event_id: str | None = None
+
+
+class GroupsReactResult(Result):
+    event: RoomEvent
+    retracted: bool = False
+
+
+method("groups.react", params=GroupsReactParams, result=GroupsReactResult,
+       doc="Append a message.reaction event targeting another room event; empty emoji retracts.")
+
+
 # ── groups.disband / stop / approve / retry ───────────────────────────────────────────────────
 
 

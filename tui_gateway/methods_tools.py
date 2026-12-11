@@ -1316,20 +1316,94 @@ def _configure_session_tools(rid, params: dict, sid: str, session) -> dict:
 
 
 # ─── Cron / learning / skills ────────────────────────────────────────────────
+def _cron_full_job(job: dict) -> dict:
+    """``_format_job`` detail row plus the full untruncated prompt — the whole point of ``get``."""
+    from cron.job_args import _format_job
+    row = _format_job(job)
+    row["prompt"] = str(job.get("prompt") or "")
+    return row
+
+
+def _cron_get(params: dict):
+    """Resolve ``name`` (id or exact name) to its full job row, or an error string."""
+    jid = _str_arg(params, "name")
+    if not jid:
+        return None, "name is required for action 'get'"
+    from cron.jobs import AmbiguousJobReference, resolve_job_ref
+    try:
+        job = resolve_job_ref(jid)
+    except AmbiguousJobReference as e:
+        return None, str(e)
+    if job is None:
+        return None, f"Job '{jid}' not found. Use action 'list' to see all jobs."
+    return job, None
+
+
+# Verbatim-copy fields: the stored shape IS the create-time input for these (schedule/repeat and
+# skill(s) are translated separately below; runtime state — last_run_at, failure_streak, … — never
+# carries into a copy).
+_DUPLICATE_COPY_FIELDS = (
+    "deliver", "model", "provider", "base_url", "script", "context_from", "enabled_toolsets",
+    "workdir", "no_agent", "attach_to_session", "monitor_script", "monitor_url", "reasoning_effort",
+    "failure_deliver", "catch_up", "interpreter", "timezone", "grace_minutes", "wrap_response",
+)
+
+
+def _cron_duplicate(params: dict):
+    """Deep-copy the job named by ``name`` under ``new_name``; returns (result, error)."""
+    jid = _str_arg(params, "name")
+    if not jid:
+        return None, "name is required for action 'duplicate'"
+    from cron.jobs import AmbiguousJobReference, create_job, resolve_job_ref
+    try:
+        source = resolve_job_ref(jid)
+    except AmbiguousJobReference as e:
+        return None, str(e)
+    if source is None:
+        return None, f"Job '{jid}' not found. Use action 'list' to see all jobs."
+    schedule = source.get("schedule_display")
+    if not schedule or schedule == "?":
+        return None, f"Job '{jid}' has no re-usable schedule to copy."
+    new_name = _str_arg(params, "new_name") or f"{source.get('name') or jid} copy"
+    kwargs: dict = {"prompt": source.get("prompt") or "", "schedule": schedule, "name": new_name}
+    for field in _DUPLICATE_COPY_FIELDS:
+        value = source.get(field)
+        if value is not None:
+            kwargs[field] = value
+    # Stored ``repeat`` is ``{'times': N, 'completed': M}``; the copy re-arms the budget (times)
+    # but starts its own completion count at zero.
+    repeat = source.get("repeat")
+    if isinstance(repeat, dict) and repeat.get("times") is not None:
+        kwargs["repeat"] = repeat["times"]
+    skills = source.get("skills") or ([source["skill"]] if source.get("skill") else [])
+    if skills:
+        kwargs["skills"] = list(skills)
+    try:
+        job = create_job(**kwargs)
+    except Exception as e:
+        return None, f"duplicate failed: {e}"
+    return {"success": True, "job": _cron_full_job(job), "duplicated_from": source.get("id")}, None
+
+
 @_scoped_rpc("cron.manage", 5023)
 def _(rid, params: dict) -> dict:
     """cronjob() keys off HERMES_HOME, so ``profile`` reaches a per-profile cron store."""
     cronjob = _tools_mod("tools.cronjob_tools").cronjob
     action, jid = params.get("action", "list"), params.get("name", "")
+    profile = _str_arg(params, "profile")
+
+    def _stamp(result: dict) -> dict:
+        # ``scoped`` proves the profile scope was honored; older gateways omit it and clients
+        # keep the safe [bot:<name>] filter.
+        if profile and isinstance(result, dict):
+            result.setdefault("scoped", profile)
+        return result
+
     if action == "list":
         # Paused jobs are excluded by default (reads as deletion in a toggle UI) — forward the flag.
         include_disabled = is_truthy_value(params.get("include_disabled", False))
         result = json.loads(cronjob(action="list", include_disabled=include_disabled))
-        # ``scoped`` proves the profile scope was honored; older gateways omit it and clients
-        # keep the safe [bot:<name>] filter.
-        if profile := _str_arg(params, "profile"):
-            result["scoped"] = profile
-        return _ok(rid, result)
+        return _ok(rid, _stamp(result))
     if action == "add":
         # Optional repeat / continuity / deliver ('bot-chat[:name]'): None keeps each cronjob() default.
         raw = cronjob(
@@ -1337,9 +1411,45 @@ def _(rid, params: dict) -> dict:
             repeat=int(params["repeat"]) if str(params.get("repeat", "")).strip().isdigit() else None,
             continuity=is_truthy_value(params.get("continuity")) if params.get("continuity") is not None else None,
             deliver=_str_arg(params, "deliver") or None)
-        return _ok(rid, json.loads(raw))
+        return _ok(rid, _stamp(json.loads(raw)))
     if action in {"remove", "pause", "resume"}:
-        return _ok(rid, json.loads(cronjob(action=action, job_id=jid)))
+        return _ok(rid, _stamp(json.loads(cronjob(action=action, job_id=jid))))
+    if action == "get":
+        job, error = _cron_get(params)
+        if error is not None:
+            return _ok(rid, _stamp({"success": False, "error": error}))
+        return _ok(rid, _stamp({"success": True, "job": _cron_full_job(job)}))
+    if action == "update":
+        if not jid:
+            return _ok(rid, _stamp({"success": False, "error": "name is required for action 'update'"}))
+        # None means "leave unchanged" in the kernel's update action; only forward client-set fields.
+        repeat_raw = params.get("repeat")
+        raw = cronjob(
+            action="update", job_id=jid,
+            schedule=_str_arg(params, "schedule") or None,
+            prompt=params.get("prompt") if params.get("prompt") is not None else None,
+            deliver=_str_arg(params, "deliver") or None,
+            repeat=int(repeat_raw) if str(repeat_raw or "").strip().isdigit() else None,
+        )
+        result = json.loads(raw)
+        # The kernel's row is a formatted preview; enrich it with the full prompt like ``get``.
+        if result.get("success") and isinstance(result.get("job"), dict):
+            full, _ = _cron_get(params)
+            if full is not None:
+                result["job"] = _cron_full_job(full)
+        return _ok(rid, _stamp(result))
+    if action == "duplicate":
+        result, error = _cron_duplicate(params)
+        if error is not None:
+            return _ok(rid, _stamp({"success": False, "error": error}))
+        return _ok(rid, _stamp(result))
+    if action == "run":
+        if not jid:
+            return _ok(rid, _stamp({"success": False, "error": "name is required for action 'run'"}))
+        # Fires in the background when the gateway's ticker is live (the usual case for this RPC);
+        # the optional extra_prompt is transient per-fire context, never persisted.
+        raw = cronjob(action="run", job_id=jid, prompt=_str_arg(params, "extra_prompt") or None)
+        return _ok(rid, _stamp(json.loads(raw)))
     return _err(rid, 4016, f"unknown cron action: {action}")
 
 

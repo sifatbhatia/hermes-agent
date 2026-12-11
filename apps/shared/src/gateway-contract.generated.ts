@@ -1806,6 +1806,18 @@ export interface RoomAuthority {
   gateway_id: string
   epoch: number
 }
+/** One tapback-style reaction on a room event. ``emoji`` empty retracts the actor's reaction on the target. ``event_id`` is the idempotency key; omitted, the server mints a fresh one (re-applying a reaction after retracting it is a new event, never a replay of the first). */
+export interface GroupsReactParams {
+  profile?: string | null
+  room_id: string
+  target_event_id: string
+  emoji?: string
+  event_id?: string | null
+}
+export interface GroupsReactResult {
+  event: RoomEvent
+  retracted?: boolean
+}
 export interface GroupsDisbandParams {
   profile?: string | null
   room_id: string
@@ -2081,6 +2093,147 @@ export interface I18nCatalogResult {
   lang: string
   surface: LocaleSurface
   messages: Record<string, string>
+}
+export interface KanbanBoardsParams {
+  profile?: string | null
+  include_archived?: boolean | null
+}
+export interface KanbanBoardsResult {
+  boards: KanbanBoard[]
+  current?: string | null
+}
+/** One board row: metadata from ``kanban_db_boards.list_boards`` plus per-status counts. */
+export interface KanbanBoard {
+  slug: string
+  name: string
+  description?: string | null
+  archived?: boolean
+  counts?: Record<string, number>
+  total?: number
+  is_current?: boolean
+  [key: string]: unknown
+}
+export interface KanbanListParams {
+  profile?: string | null
+  board?: string | null
+  status?: string | null
+  assignee?: string | null
+  include_archived?: boolean | null
+  limit?: number | null
+}
+export interface KanbanListResult {
+  board: string
+  tasks: KanbanTask[]
+  count: number
+}
+/** ``hermes_cli/kanban_db.py::Task`` serialized; open because the kernel owns the row. */
+export interface KanbanTask {
+  id: string
+  title: string
+  body?: string | null
+  assignee?: string | null
+  status: string
+  priority?: number
+  created_by?: string | null
+  created_at?: number | null
+  started_at?: number | null
+  completed_at?: number | null
+  result?: string | null
+  board?: string | null
+  project_id?: string | null
+  branch_name?: string | null
+  workspace_kind?: string | null
+  consecutive_failures?: number | null
+  last_failure_error?: string | null
+  [key: string]: unknown
+}
+export interface KanbanGetParams {
+  profile?: string | null
+  task_id: string
+  board?: string | null
+}
+export interface KanbanGetResult {
+  board: string
+  task: KanbanTask
+  parents: string[]
+  children: string[]
+  comments: KanbanComment[]
+  runs: KanbanRun[]
+  latest_summary?: string | null
+}
+/** ``hermes_cli/kanban_db.py::Comment`` serialized. */
+export interface KanbanComment {
+  id: number
+  task_id: string
+  author: string
+  body: string
+  created_at: number
+  [key: string]: unknown
+}
+/** ``hermes_cli/kanban_db.py::Run`` serialized. */
+export interface KanbanRun {
+  id: number
+  task_id: string
+  profile?: string | null
+  status?: string | null
+  started_at?: number | null
+  ended_at?: number | null
+  outcome?: string | null
+  summary?: string | null
+  error?: string | null
+  [key: string]: unknown
+}
+export interface KanbanCreateParams {
+  profile?: string | null
+  board?: string | null
+  title?: string | null
+  body?: string | null
+  assignee?: string | null
+  priority?: number | null
+  parents?: string[] | null
+  initial_status?: 'running' | 'blocked' | null
+  triage?: boolean | null
+  idempotency_key?: string | null
+  tasks?: KanbanCreateTaskInput[] | null
+}
+/** One entry of a dependency-linked pipeline (``tasks``). ``ref`` is a client-chosen key sibling entries may cite in ``parents`` to wire the graph before ids exist. */
+export interface KanbanCreateTaskInput {
+  ref?: string | null
+  title: string
+  body?: string | null
+  assignee?: string | null
+  priority?: number | null
+  parents?: string[] | null
+  initial_status?: 'running' | 'blocked' | null
+  triage?: boolean | null
+  [key: string]: unknown
+}
+export interface KanbanCreateResult {
+  board: string
+  task_id?: string | null
+  task?: KanbanTask | null
+  task_ids?: string[] | null
+  tasks?: KanbanTask[] | null
+}
+export interface KanbanMutateParams {
+  profile?: string | null
+  task_id: string
+  board?: string | null
+  action: 'edit' | 'assign' | 'comment' | 'archive' | 'block' | 'unblock'
+  title?: string | null
+  body?: string | null
+  priority?: number | null
+  assignee?: string | null
+  text?: string | null
+  reason?: string | null
+  kind?: 'needs_input' | 'transient' | 'dependency' | 'capability' | null
+}
+export interface KanbanMutateResult {
+  success: boolean
+  action: string
+  board: string
+  task?: KanbanTask | null
+  detail?: Record<string, unknown> | null
 }
 export type PingParams = Record<string, never>
 export interface PingResult {
@@ -4254,9 +4407,11 @@ export interface CronManageParams {
   repeat?: number | string | null
   continuity?: boolean | string | null
   deliver?: string | null
+  new_name?: string | null
+  extra_prompt?: string | null
   profile?: string | null
 }
-export type CronAction = 'list' | 'add' | 'remove' | 'pause' | 'resume'
+export type CronAction = 'list' | 'add' | 'remove' | 'pause' | 'resume' | 'get' | 'update' | 'duplicate' | 'run'
 /** Pass-through of ``tools/cronjob_tools.py::cronjob`` JSON: ``list`` → ``jobs``/``count`` (+ ``scoped`` when profile-scoped); ``add`` → the created job's summary + ``job``; ``remove`` → ``removed_job``; ``pause``/``resume`` → ``job``. A tool-level failure lands in ``error``. */
 export interface CronManageResult {
   success?: boolean | null
@@ -4287,6 +4442,7 @@ export interface CronJobRow {
   skill?: string | null
   skills?: string[]
   prompt_preview?: string
+  prompt?: string | null
   model?: string | null
   provider?: string | null
   base_url?: string | null
@@ -6806,7 +6962,7 @@ export interface RpcMethods {
   'connectors.policy.set': { params: ConnectorPolicySetParams; result: ConnectorPolicySetResult }
   /** The scoped profile's cached or current tool list for one connector. */
   'connectors.tools': { params: ConnectorToolsParams; result: ConnectorToolsResult }
-  /** List/add/remove/pause/resume cron jobs in the (optionally profile-scoped) cron store. */
+  /** List/add/remove/pause/resume/get/update/duplicate/run cron jobs in the (optionally profile-scoped) cron store. ``get`` returns the full prompt, unlike list previews; ``run`` fires the job immediately in the background. When ``profile`` is given the store resolves to that profile's home and the result carries ``scoped``. */
   'cron.manage': { params: CronManageParams; result: CronManageResult }
   /** Block/unblock NEW spawns globally (active children keep running); returns the new state. */
   'delegation.pause': { params: DelegationPauseParams; result: DelegationPauseResult }
@@ -6880,6 +7036,8 @@ export interface RpcMethods {
   'groups.peer.revoke': { params: GroupsPeerRevokeParams; result: GroupsPeerRevokeResult }
   /** Continue a replicated room on this gateway at epoch + 1; requires confirm=true. */
   'groups.promote': { params: GroupsPromoteParams; result: GroupsPromoteResult }
+  /** Append a message.reaction event targeting another room event; empty emoji retracts. */
+  'groups.react': { params: GroupsReactParams; result: GroupsReactResult }
   /** Rename one hosted room atomically with its replay event. */
   'groups.rename': { params: GroupsRenameParams; result: GroupsRenameResult }
   /** The local replica's coverage and authority lineage for one room. */
@@ -6918,6 +7076,16 @@ export interface RpcMethods {
   'input.detect_drop': { params: InputDetectDropParams; result: InputDetectDropResult }
   /** Session/message counts over the last ``days`` for the (optionally scoped) profile store. */
   'insights.get': { params: InsightsGetParams; result: InsightsGetResult }
+  /** List the shared kanban boards (default + named) with per-status task counts. */
+  'kanban.boards': { params: KanbanBoardsParams; result: KanbanBoardsResult }
+  /** Create one task or a dependency-linked pipeline through the kanban kernel, which enforces claim, dependency and lifecycle invariants. */
+  'kanban.create': { params: KanbanCreateParams; result: KanbanCreateResult }
+  /** Full detail of one task: body, result, dependency links, comments and run history. */
+  'kanban.get': { params: KanbanGetParams; result: KanbanGetResult }
+  /** List tasks on one board, optionally filtered by status/assignee; archived rows are excluded unless include_archived. */
+  'kanban.list': { params: KanbanListParams; result: KanbanListResult }
+  /** Fenced task mutation: edit title/body/priority, assign, comment, archive, block or unblock — always through kernel functions, never raw run/dispatcher internals. */
+  'kanban.mutate': { params: KanbanMutateParams; result: KanbanMutateResult }
   /** Archive a skill (restorable via curator) or remove a memory chunk. */
   'learning.delete': { params: LearningNodeParams; result: LearningMutationResult }
   /** Node content (SKILL.md or memory chunk) for an edit prefill. */
@@ -7341,6 +7509,7 @@ export const RPC_METHODS = [
   'groups.peer.register',
   'groups.peer.revoke',
   'groups.promote',
+  'groups.react',
   'groups.rename',
   'groups.replica_state',
   'groups.replicate',
@@ -7360,6 +7529,11 @@ export const RPC_METHODS = [
   'image.render',
   'input.detect_drop',
   'insights.get',
+  'kanban.boards',
+  'kanban.create',
+  'kanban.get',
+  'kanban.list',
+  'kanban.mutate',
   'learning.delete',
   'learning.detail',
   'learning.edit',

@@ -266,12 +266,37 @@ def _normalized_tool_records(events: list[dict[str, Any]]) -> dict[str, dict[str
     return out
 
 
+def _shape_reactions(
+    reactions: list[dict[str, Any]] | None, room_id: str, roster: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]] | None:
+    """Wire-shape one event's folded reactions: member actors resolve to their roster speaker,
+    the user actor renders as the human. ``None`` when there is nothing to show."""
+    if not reactions:
+        return None
+    out: list[dict[str, Any]] = []
+    for row in reactions:
+        entry: dict[str, Any] = {"emoji": row.get("emoji"), "actorId": row.get("actor_id"), "actorKind": row.get("actor_kind")}
+        if row.get("actor_kind") == "member":
+            speaker = _speaker_for(room_id, roster, _text(row.get("member_id")) or _text(row.get("actor_id")))
+            entry["memberId"] = speaker["memberId"]
+            entry["displayName"] = speaker["displayName"]
+        else:
+            entry["displayName"] = _text(row.get("display_name")) or "You"
+        if isinstance(row.get("created_at"), (int, float)):
+            entry["createdAt"] = row["created_at"]
+        out.append(entry)
+    return out or None
+
+
 def project_room_events(events: list[dict[str, Any]], room: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    from gateway.hosted_room_reactions import fold_reactions
+
     room_id = str((room or {}).get("room_id") or (events[0].get("room_id") if events else "") or "")
     roster = _roster_lookup(room, events)
     tools_by_msg = _normalized_tool_records(events)
     sorted_evs = sorted(events, key=lambda e: int(_num(e.get("seq"), 0)))
     ev_ids = {e.get("event_id") for e in sorted_evs if isinstance(e.get("event_id"), str)}
+    reactions_by_target = fold_reactions(sorted_evs)
     rows: list[dict[str, Any]] = []
     seen_rounds: set[str] = set()
     last_round_by_disc: dict[str, int] = {}
@@ -338,6 +363,9 @@ def project_room_events(events: list[dict[str, Any]], room: dict[str, Any] | Non
             if prior is None or r_idx >= prior:
                 last_round_by_disc[disc_key] = r_idx
 
+        if kind == "message.reaction":
+            continue  # transcript metadata: folded onto its target row, never a row of its own
+
         if kind == "message.user":
             txt = _text(p.get("text"))
             atts = _attachments_of(room_id, ev.get("event_id"), p)
@@ -347,6 +375,9 @@ def project_room_events(events: list[dict[str, Any]], room: dict[str, Any] | Non
                     row["threadId"] = tid
                 if atts:
                     row["attachments"] = atts
+                rxns = _shape_reactions(reactions_by_target.get(str(ev.get("event_id") or "")), room_id, roster)
+                if rxns:
+                    row["reactions"] = rxns
                 rows.append(row)
             continue
 
@@ -382,6 +413,9 @@ def project_room_events(events: list[dict[str, Any]], room: dict[str, Any] | Non
                 row["toolRecords"] = tools["records"]
                 if tools.get("omitted"):
                     row["toolsOmitted"] = tools["omitted"]
+            rxns = _shape_reactions(reactions_by_target.get(str(ev.get("event_id") or "")), room_id, roster)
+            if rxns:
+                row["reactions"] = rxns
             rows.append(row)
             continue
 
@@ -1185,6 +1219,32 @@ def register_room_routes(app_routes: list, *, cache: SwrCache, hub: FrangePushHu
         except Exception as exc:
             return _err_resp(exc)
 
+    async def react_room(req: Request) -> JSONResponse:
+        try:
+            room_id = _text(req.path_params.get("room_id")).strip()
+            if not room_id:
+                raise _HttpError(400, "room_id is required")
+            body = await req.json()
+            if not isinstance(body, dict):
+                raise _HttpError(400, "expected a JSON object")
+            target = _text(body.get("targetEventId") or body.get("target_event_id")).strip()
+            if not target:
+                raise _HttpError(400, "targetEventId is required")
+            emoji = body.get("emoji")
+            if emoji is not None and not isinstance(emoji, str):
+                raise _HttpError(400, "emoji must be a string (empty retracts)")
+            params: dict[str, Any] = {"room_id": room_id, "target_event_id": target, "emoji": emoji or ""}
+            ev_id = _text(body.get("eventId") or body.get("event_id")).strip()
+            if ev_id:
+                params["event_id"] = ev_id
+            res = await dispatch_rpc("groups.react", params)
+            cache.invalidate("rooms")
+            hub.publish("rooms", event="groups.changed", payload={"room_ids": [room_id]})
+            r = res if isinstance(res, dict) else {}
+            return JSONResponse({"ok": True, "event": r.get("event"), "retracted": r.get("retracted") is True})
+        except Exception as exc:
+            return _err_resp(exc)
+
     async def rooms_events(req: Request) -> StreamingResponse:
         async def _stream_rooms():
             yield "retry: 1000\n\n"
@@ -1223,5 +1283,6 @@ def register_room_routes(app_routes: list, *, cache: SwrCache, hub: FrangePushHu
         Route("/api/rooms/rename", rename_room, methods=["POST"]),
         Route("/api/rooms/context", context_room, methods=["POST"]),
         Route("/api/rooms/disband", disband_room, methods=["POST"]),
+        Route("/api/rooms/{room_id}/react", react_room, methods=["POST"]),
         Route("/api/rooms/events", rooms_events, methods=["GET"]),
     ])

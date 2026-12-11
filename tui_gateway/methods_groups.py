@@ -24,7 +24,7 @@ _METHODS = (
     "groups.rename", "groups.members.update", "groups.context", "groups.log", "groups.disband", "groups.replicate", "groups.replica_state",
     "groups.promote", "groups.demote", "groups.stop", "groups.continue", "groups.retry", "groups.approve",
     "groups.peer.invite", "groups.peer.revoke", "groups.peer.register", "groups.attachment.upload",
-    "groups.attachment.download")
+    "groups.attachment.download", "groups.react")
 #: ``groups.discard`` is forwarded to an owning gateway only, so local capabilities never list it.
 LONG_HANDLERS = frozenset(_METHODS) | {"groups.discard"}
 
@@ -494,6 +494,22 @@ def _(rid, params: dict, service) -> dict:
     return _ok(rid, {
         "event": event, "client_event_id": client_event_id, "accepted": True,
         "driver_started": True})
+
+
+@_room_method("groups.react", code=5124, room_code=4127, store=True)
+def _(rid, params: dict, store) -> dict:
+    """Append one tapback ``message.reaction`` (empty ``emoji`` retracts) onto the room log."""
+    from gateway.hosted_room_reactions import react_to_event
+    target = str(params.get("target_event_id") or "").strip()
+    if not target:
+        return _err(rid, 4127, "target_event_id is required", {"reason": "invalid_params"})
+    emoji = params.get("emoji")
+    if emoji is None:
+        emoji = ""
+    event = react_to_event(
+        store, placement="shared", room_id=params.get("room_id"), target_event_id=target,
+        emoji=emoji, event_id=params.get("event_id"))
+    return _ok(rid, {"event": event, "retracted": not bool(emoji)})
 
 
 @_room_method(

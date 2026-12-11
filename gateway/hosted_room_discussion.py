@@ -422,6 +422,32 @@ def _validate_user_event(kind: str, payload: Payload, actor: Payload, room: Disc
     return payload
 
 
+_MAX_REACTION_EMOJI_CHARS = 64
+
+
+def _validate_reaction_event(kind: str, payload: Payload, actor: Payload, room: DiscussionRoom) -> Payload:
+    """One tapback-style reaction targeting another room event; empty ``emoji`` retracts the
+    actor's reaction on that target. Reactions are transcript metadata — they never enter the
+    discussion input (``_thread_messages`` only reads message.user/message.member)."""
+    _exact_fields(payload, label="message.reaction payload", required={"target_event_id", "emoji"},
+                  optional={"member_id"})
+    payload = dict(payload)
+    _identifier(payload.get("target_event_id"), label="target_event_id")
+    emoji = payload.get("emoji")
+    if not isinstance(emoji, str) or len(emoji) > _MAX_REACTION_EMOJI_CHARS:
+        raise DiscussionValidationError("message.reaction emoji must be a string of at most 64 characters")
+    actor_kind = actor.get("kind")
+    if actor_kind == "member":
+        member = _member_by_id(room, payload.get("member_id") or actor.get("id"))
+        payload["member_id"] = member.member_id
+        expected = {**_member_actor(member, display_name=False), "connection_id": _peer_id(member)}
+        if any(actor.get(key) != value for key, value in expected.items()):
+            raise DiscussionValidationError("message.reaction actor does not match roster")
+    elif actor_kind != "user":
+        raise DiscussionValidationError("message.reaction requires a user or member actor")
+    return payload
+
+
 def _validate_member_message(kind: str, payload: Payload, actor: Payload, room: DiscussionRoom) -> Payload:
     _exact_fields(payload, label="message.member payload", required=_MEMBER_MESSAGE_FIELDS,
                   optional={"attachments", "recipient_member_ids"})
@@ -487,6 +513,7 @@ def _validate_gateway_event(kind: str, payload: Payload, actor: Payload, room: D
 
 _EVENT_VALIDATORS = {
     "message.user": _validate_user_event, "message.member": _validate_member_message,
+    "message.reaction": _validate_reaction_event,
     **dict.fromkeys(_TERMINAL_EVENT_KINDS, _validate_terminal_event),
     **dict.fromkeys(_GATEWAY_EVENT_FIELDS, _validate_gateway_event),
     lead_routing.ASSIGNMENT_EVENT_KIND: lead_routing.validate_assignment_event,
