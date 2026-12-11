@@ -136,3 +136,11 @@ def test_v2_inbound_message_filters_and_dispatches_and_replies(tmp_path: Path, m
     assert call["json"]["senderId"] == "pho_usr_agent"
     assert call["json"]["parentMessageId"] == "pho_msg_1"
     assert call["json"]["content"] == {"type": "text", "format": "plain", "text": "Hello from Hermes!"}
+
+
+def test_photon_env_keys_never_inherit_into_bot_profiles() -> None:
+    from hermes_cli.profile_inherit import is_inheritable_env_key
+
+    for key in ("PHOTON_PROJECT_ID", "PHOTON_API_KEY", "PHOTON_PROJECT_SECRET", "PHOTON_AGENT_HANDLE", "SPECTRUM_PROJECT_ID"):
+        assert is_inheritable_env_key(key) is False
+    assert is_inheritable_env_key("OPENROUTER_API_KEY") is True
