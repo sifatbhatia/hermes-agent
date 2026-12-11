@@ -285,6 +285,7 @@ class PhotonV2Adapter(BasePlatformAdapter):
         )
         self._dedup = MessageDeduplicator(max_size=_DEDUP_MAX_SIZE, ttl_seconds=_DEDUP_WINDOW_SECONDS)
         self._space_senders: dict[str, str] = _load_space_senders()
+        self._space_kinds: dict[str, str] = {}
         self._last_typing_at: dict[str, float] = {}
         self._sent_message_ids: set[str] = set()
         self._http: Optional[httpx.AsyncClient] = None
@@ -611,6 +612,7 @@ class PhotonV2Adapter(BasePlatformAdapter):
             return
 
         space_kind = str(space.get("kind") or "direct").lower()
+        self._space_kinds[space_id] = space_kind
         chat_type = "group" if space_kind == "group" else "dm"
         if chat_type == "group" and self._require_mention:
             if not any(pat.search(text or "") for pat in self._mention_patterns):
@@ -685,7 +687,9 @@ class PhotonV2Adapter(BasePlatformAdapter):
             "senderId": sender_id,
             "content": content,
         }
-        if reply_to:
+        # Only attach parentMessageId (inline iMessage thread reply) in group chats; in 1:1 DMs
+        # send normal flat messages in the main conversation thread.
+        if reply_to and self._space_kinds.get(chat_id) == "group":
             body["parentMessageId"] = reply_to
         key = idempotency_key or f"hermes-{uuid.uuid4().hex}"
         try:

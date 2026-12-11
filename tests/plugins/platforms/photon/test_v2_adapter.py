@@ -134,7 +134,7 @@ def test_v2_inbound_message_filters_and_dispatches_and_replies(tmp_path: Path, m
     assert call["headers"]["Idempotency-Key"]
     assert call["json"]["spaceId"] == "pho_spc_1"
     assert call["json"]["senderId"] == "pho_usr_agent"
-    assert call["json"]["parentMessageId"] == "pho_msg_1"
+    assert "parentMessageId" not in call["json"]
     assert call["json"]["content"] == {"type": "text", "format": "plain", "text": "Hello from Hermes!"}
 
 
