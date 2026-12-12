@@ -696,6 +696,51 @@ def register_thread_routes(app_routes: list, *, cache: SwrCache, hub: FrangePush
         except Exception as exc:
             return JSONResponse({"error": friendly_error_message(exc)}, status_code=502)
 
+    async def rename_thread(req: Request) -> JSONResponse:
+        """Prepare or commit one fenced rename without creating a session or resolving unknown work."""
+        try:
+            body = await req.json() if req.method == "POST" else {}
+            tid = str(body.get("sessionId") or req.query_params.get("sessionId") or "").strip()
+            if not tid:
+                return JSONResponse({"error": "sessionId required"}, status_code=400)
+            rec = get_registry().get(tid) or get_registry().by_session(tid) or {}
+            if rec.get("agent"):
+                return JSONResponse({"error": "Renaming coding-agent threads is not supported."}, status_code=400)
+            sid = str(rec.get("sessionId") or tid)
+            profile = rec.get("profile")
+            resumed = await dispatch_rpc("session.resume", {"session_id": sid, "omit_messages": True}, profile=profile)
+            info = resumed.get("info") if isinstance(resumed.get("info"), dict) else {}
+            if not isinstance(info.get("title"), str):
+                return JSONResponse({"error": "The conversation title could not be verified."}, status_code=409)
+            if info.get("title") == "Bot Chat":
+                return JSONResponse({"error": "Bot Chat cannot be renamed."}, status_code=400)
+            if req.method == "GET":
+                if not isinstance(resumed.get("revision"), int):
+                    return JSONResponse({"error": "Hermes did not provide a conversation revision."}, status_code=502)
+                return JSONResponse({"sessionId": resumed.get("session_id") or sid,
+                                     "title": info.get("title"), "revision": resumed["revision"],
+                                     "generation": resumed.get("execution_generation")})
+            title = body.get("title")
+            revision = body.get("revision")
+            if not isinstance(title, str) or not title.strip() or len(title.strip()) > 200 or type(revision) is not int:
+                return JSONResponse({"error": "Enter a title of 1 to 200 characters."}, status_code=400)
+            params = {"session_id": sid, "request_id": str(uuid.uuid4()), "expected_revision": revision,
+                      "operation": "rename", "payload": {"title": title.strip()}}
+            if type(body.get("generation")) is int:
+                params["expected_generation"] = body["generation"]
+            result = await dispatch_rpc("session.mutate", params, profile=profile)
+            learn_fences(sid, result)
+            cache.invalidate("sessions")
+            hub.publish("sessions")
+            if not isinstance(result, dict) or not isinstance(result.get("title"), str):
+                return JSONResponse({"error": "Hermes accepted the change but did not return its title. Refresh the conversation list."}, status_code=502)
+            return JSONResponse(result)
+        except RpcError as exc:
+            status = 409 if any(x in str(exc).lower() for x in ("revision_conflict", "stale_generation", "unknown_execution", "session_busy")) else 502
+            return JSONResponse({"error": friendly_error_message(exc)}, status_code=status)
+        except Exception as exc:
+            return JSONResponse({"error": friendly_error_message(exc)}, status_code=502)
+
     async def tool_result_get(req: Request) -> JSONResponse:
         sid = (req.query_params.get("sessionId") or "").strip()
         call_id = (req.query_params.get("toolCallId") or "").strip()
@@ -918,6 +963,7 @@ def register_thread_routes(app_routes: list, *, cache: SwrCache, hub: FrangePush
 
     app_routes.extend([
         Route("/api/threads/open", open_thread, methods=["POST"]),
+        Route("/api/threads/rename", rename_thread, methods=["GET", "POST"]),
         Route("/api/bots/open", open_bot, methods=["POST"]),
         Route("/api/threads/tool-result", tool_result_get, methods=["GET"]),
         Route("/api/threads/model", thread_model_get, methods=["GET"]),

@@ -81,15 +81,60 @@ def handle_api_error(
     if agent.thinking_callback:
         agent.thinking_callback("")
 
+    status_code = getattr(api_error, "status_code", None)
+    error_context = agent._extract_api_error_context(api_error)
+
+    if (getattr(agent, "provider", "") or "").strip().lower() == "openai-codex":
+        from agent.turn_recovery_codex import (codex_failure_result, codex_quota_retry_allowed, codex_turn_pristine,
+                                               _is_codex_token_expired, _recover_stale_codex_reasoning)
+        quota = status_code == 429 and str(error_context.get("reason") or "").strip().lower() == "usage_limit_reached"
+        safe = quota and codex_quota_retry_allowed(agent, error_context, messages, current_turn_user_idx)
+        if safe and not _retry.codex_quota_rotation_attempted:
+            _retry.codex_quota_rotation_attempted = True
+            recovered, _retry.has_retried_429 = agent._recover_with_credential_pool(
+                status_code=429, has_retried_429=_retry.has_retried_429,
+                classified_reason=FailoverReason.rate_limit, error_context=error_context,
+            )
+            if recovered:
+                return _verdict("continue")
+        pristine = codex_turn_pristine(agent, messages, current_turn_user_idx)
+        unknown = "unknown_execution" in str(error_context.get("message") or "").lower()
+        if not quota and pristine and not unknown and status_code in (400, 401, 403, 422):
+            recovered, active_system_prompt = recover_before_classification(
+                agent, api_error, messages=messages, api_messages=api_messages, api_kwargs=api_kwargs,
+                active_system_prompt=active_system_prompt,
+            )
+            if recovered:
+                return _verdict("continue")
+            if status_code == 401 and _is_codex_token_expired(agent, api_error) and _recover_stale_codex_reasoning(
+                agent, _retry, messages, api_messages
+            ):
+                return _verdict("continue")
+            if status_code == 401 and not _retry.codex_auth_retry_attempted:
+                _retry.codex_auth_retry_attempted = True
+                from agent.agent_runtime_helpers import _failed_credential_identity, _recover_auth_failure
+                pool = getattr(agent, "_credential_pool", None)
+                if pool is not None:
+                    key, entry_id = _failed_credential_identity(agent, pool)
+                    if key and any(entry.runtime_api_key == key for entry in pool.entries()):
+                        recovered, _retry.has_retried_429 = _recover_auth_failure(
+                            agent, pool, status_code=401, has_retried_429=_retry.has_retried_429,
+                            error_context=error_context, api_key_hint=key, credential_id=entry_id,
+                            rotate_and_swap=lambda *_args, **_kwargs: False,
+                        )
+                        if recovered:
+                            return _verdict("continue")
+                elif agent._try_refresh_codex_client_credentials(force=True):
+                    return _verdict("continue")
+        return _verdict("return", codex_failure_result(messages, api_call_count, quota=quota, unsafe=quota and not safe,
+                                                        delivered=getattr(agent, "_current_streamed_assistant_text", None)))
+
     _recovered, active_system_prompt = recover_before_classification(
         agent, api_error, messages=messages, api_messages=api_messages, api_kwargs=api_kwargs,
         active_system_prompt=active_system_prompt,
     )
     if _recovered:
         return _verdict("continue")
-
-    status_code = getattr(api_error, "status_code", None)
-    error_context = agent._extract_api_error_context(api_error)
 
     # A Nous 402/403 carries the same x-nous-credits-* headers as a success, and a usage-window plan's
     # "ran out for this model" / "payment paused" state is only visible on the blocking response itself

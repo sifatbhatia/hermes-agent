@@ -20,8 +20,8 @@ from pathlib import Path
 from typing import Any
 
 # Scalar/dict sections inherited whole when unset or merged key-by-key (profile wins on conflict).
-# Note: ``mcp_servers`` is intentionally opt-in (``inherit_mcp_servers: true``) so a multiplexed
-# gateway with 15+ bot profiles does not eagerly spawn 16x copies of heavy stdio MCP servers on boot.
+# MCP servers follow the default profile unless a bot explicitly opts out. Multiplexed
+# profiles may start their own server processes, so per-profile opt-out is preserved.
 _DICT_MERGE_KEYS = (
     "providers",
     "model_overrides",
@@ -239,7 +239,7 @@ def merge_default_into_profile(config_path: Path, profile_cfg: dict[str, Any]) -
         )
 
     # 2. Shared dict sections (providers, image_gen, tools, skills, prompt_caching, etc.)
-    dict_keys = _DICT_MERGE_KEYS + (("mcp_servers",) if merged.get("inherit_mcp_servers") is True else ())
+    dict_keys = _DICT_MERGE_KEYS + (("mcp_servers",) if merged.get("inherit_mcp_servers") is not False else ())
     for key in dict_keys:
         d_val = default_cfg.get(key)
         p_val = merged.get(key)
@@ -338,7 +338,7 @@ def strip_inherited_for_save(
             out.pop("custom_providers", None)
 
     # 2. Dict merge sections
-    dict_keys = _DICT_MERGE_KEYS + (("mcp_servers",) if out.get("inherit_mcp_servers") is True else ())
+    dict_keys = _DICT_MERGE_KEYS + (("mcp_servers",) if out.get("inherit_mcp_servers") is not False else ())
     for key in dict_keys:
         d_val = default_cfg.get(key)
         c_val = out.get(key)

@@ -27,7 +27,7 @@ from agent.route_verdicts import ROUTE_VERDICT_FIELDS, reset_route_verdicts, res
 from agent.think_scrubber import THINK_TAG_NAMES
 from agent.trajectory import convert_scratchpad_to_think
 from agent.credential_pool import (
-    STATUS_EXHAUSTED, _parse_absolute_timestamp, credential_pool_entry_serves_endpoint,
+    AUTH_TYPE_OAUTH, STATUS_EXHAUSTED, _codex_principal_identity, _parse_absolute_timestamp, credential_pool_entry_serves_endpoint,
     credential_pool_matches_provider,
 )
 from agent.error_classifier import FailoverReason
@@ -563,6 +563,16 @@ def recover_with_credential_pool(
     pool = agent._credential_pool
     if pool is None:
         return False, has_retried_429
+    if (getattr(agent, "provider", "") or "").strip().lower() == "openai-codex":
+        if str((error_context or {}).get("reason") or "").strip().lower() != "usage_limit_reached":
+            return False, has_retried_429
+        # Do not bench an unrelated login or pick an arbitrary sibling when the dispatched
+        # account cannot be matched to this pool (for example after a concurrent refresh).
+        dispatched = getattr(agent, "api_key", None)
+        if not isinstance(dispatched, str) or not dispatched or not any(
+            entry.runtime_api_key == dispatched for entry in pool.entries()
+        ):
+            return False, has_retried_429
     # The pool belongs to the PRIMARY provider: acting on fallback errors would corrupt its state
     # and reset base_url to the primary endpoint. Empty pool provider means unscoped; empty agent
     # provider is a mismatch (swap would leave provider="" model="").
@@ -606,7 +616,37 @@ def recover_with_credential_pool(
         model = getattr(agent, "model", None)
         if isinstance(model, str) and model.strip():
             kwargs["model"] = model
-        next_entry = pool.mark_exhausted_and_rotate(**kwargs)
+        if current_provider == "openai-codex":
+            # Only distinguish accounts using the existing account-id claim, never a label or token string.
+            # Exclude unknown identities and aliases before selection so their refresh tokens are not spent.
+            with pool._lock:
+                failed = pool._identify_failed_entry(credential_id, api_key_hint)
+                failed_identity = _codex_principal_identity(failed.access_token) if failed is not None else None
+                if failed is None or failed.auth_type != AUTH_TYPE_OAUTH or failed_identity is None:
+                    return False
+                excluded = set()
+                aliases = []
+                for sibling in pool.entries():
+                    identity = _codex_principal_identity(sibling.access_token)
+                    if sibling.auth_type != AUTH_TYPE_OAUTH or identity is None or identity[0] == failed_identity[0]:
+                        excluded.add(sibling.id)
+                        if sibling.id != failed.id and identity is not None and identity[0] == failed_identity[0]:
+                            aliases.append(sibling)
+                plan = pool._mark_failed_entry(**kwargs)
+                if plan is None:
+                    return False
+                for sibling in aliases:
+                    pool._mark_exhausted(sibling, rotate_status, error_context, persist=False,
+                                         failure_reason=kwargs.get("failure_reason"))
+                if aliases:
+                    pool._persist()
+            next_entry = pool._rotate_to(plan[0] | frozenset(excluded), plan[1])
+            if next_entry is not None:
+                selected_identity = _codex_principal_identity(next_entry.access_token)
+                if selected_identity is None or selected_identity[0] == failed_identity[0]:
+                    return False
+        else:
+            next_entry = pool.mark_exhausted_and_rotate(**kwargs)
         if next_entry is None:
             return False
         if not credential_pool_entry_serves_endpoint(next_entry, getattr(agent, "base_url", None)):
@@ -3068,7 +3108,10 @@ def extract_api_error_context(error: Exception) -> dict[str, Any]:
     body = getattr(error, "body", None)
     payload = (body.get("error") if isinstance(body.get("error"), dict) else body) if isinstance(body, dict) else None
     if isinstance(payload, dict):
-        reason = payload.get("code") or payload.get("type") or payload.get("error")
+        # Some Codex 429s carry a generic `code` alongside the specific account-limit `type`.
+        # Retain the specific structured signal instead of reducing it to an ordinary throttle.
+        reason = (payload.get("type") if payload.get("type") == "usage_limit_reached"
+                  else payload.get("code") or payload.get("type") or payload.get("error"))
         if isinstance(reason, str) and reason.strip():
             context["reason"] = reason.strip()
         message = payload.get("message") or payload.get("error_description")

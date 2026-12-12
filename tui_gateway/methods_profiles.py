@@ -355,15 +355,27 @@ def _(rid, params: dict) -> dict:
     if err is not None:
         return err
     with _hermes_home_scope(profile_dir):
-        from agent.skill_utils import iter_skill_index_files
+        from agent.skill_utils import _default_profile_skills_dir, iter_skill_index_files
         from hermes_cli.config import load_config
         from hermes_cli.skills_config import get_disabled_skills
         cfg = load_config() or {}
         disabled = {s.lower() for s in get_disabled_skills(cfg)}
-        skills_root = profile_dir / "skills"
-        installed = [
-            {"name": md.parent.name, "enabled": md.parent.name.lower() not in disabled}
-            for md in (iter_skill_index_files(skills_root, "SKILL.md") if skills_root.is_dir() else ())]
+        skills_roots = [profile_dir / "skills"]
+        shared_skills = _default_profile_skills_dir()
+        if shared_skills is not None:
+            skills_roots.append(shared_skills)
+        installed = []
+        seen = set()
+        for skills_root in skills_roots:
+            if not skills_root.is_dir():
+                continue
+            for md in iter_skill_index_files(skills_root, "SKILL.md"):
+                name = md.parent.name
+                key = name.lower()
+                if key in seen:
+                    continue
+                seen.add(key)
+                installed.append({"name": name, "enabled": key not in disabled})
         toolsets_out, pinned_set = _describe_toolsets(cfg)
         soul_path = profile_dir / "SOUL.md"
         soul = _try(lambda: soul_path.read_text(encoding="utf-8", errors="replace") if soul_path.is_file() else "", "")

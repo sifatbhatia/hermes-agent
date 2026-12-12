@@ -431,8 +431,17 @@ def capability_fingerprint(home: str | os.PathLike | None = None) -> str:
 
     def _skills() -> list[str]:
         skills_root = resolved / "skills"
-        if not skills_root.is_dir():
-            return []
+        skills_roots = [skills_root]
+        if cfg.get("inherit_default") is not False:
+            try:
+                from hermes_constants import named_profile_home
+                named = named_profile_home(resolved)
+                if named is not None:
+                    shared = named.parent.parent / "skills"
+                    if shared.is_dir():
+                        skills_roots.append(shared)
+            except Exception:
+                pass
         # The same walk every other reader of this tree uses (skills_list/skill_view, the prompt's
         # skills index, skill_count): it prunes EXCLUDED_SKILL_DIRS — ``.archive``, ``.curator_backups``,
         # ``node_modules`` … — and each skill's support dirs. A raw ``**/SKILL.md`` glob counted files
@@ -442,8 +451,12 @@ def capability_fingerprint(home: str | os.PathLike | None = None) -> str:
         # intended: a different org sees a different skills index, so it needs a different prompt.
         from agent.skill_utils import iter_skill_index_files
 
-        return sorted(str(p.parent.relative_to(skills_root))
-                      for p in iter_skill_index_files(skills_root, "SKILL.md"))
+        found = []
+        for root in skills_roots:
+            if not root.is_dir():
+                continue
+            found.extend(str(p.parent.relative_to(root)) for p in iter_skill_index_files(root, "SKILL.md"))
+        return sorted(set(found))
 
     surface["soul"] = _swallow(_soul, "")
     surface["skills"] = _swallow(_skills, [])

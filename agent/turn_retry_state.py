@@ -16,6 +16,7 @@ class TurnRetryState:
 
     # Per-provider OAuth / credential refresh guards
     codex_auth_retry_attempted: bool = False
+    codex_quota_rotation_attempted: bool = False
     anthropic_auth_retry_attempted: bool = False
     nous_auth_retry_attempted: bool = False
     nous_paid_entitlement_refresh_attempted: bool = False

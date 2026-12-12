@@ -151,6 +151,21 @@ def register_core_routes(app_routes: list, *, runner: Any, cache: SwrCache, hub:
 
     bind_runner(runner)
     started_at = time.time()
+    restart_in_progress = False
+
+    async def restart_gateway_route(_req: Request) -> JSONResponse:
+        nonlocal restart_in_progress
+        if restart_in_progress:
+            return JSONResponse({"error": "hermes gateway restart already in progress"}, status_code=502)
+        restart_in_progress = True
+        try:
+            from .restart import restart_gateway
+            await restart_gateway()
+        except Exception as exc:
+            return JSONResponse({"error": str(exc) or exc.__class__.__name__}, status_code=502)
+        finally:
+            restart_in_progress = False
+        return JSONResponse({"ok": True})
 
     async def health(_req: Request) -> JSONResponse:
         return JSONResponse({
@@ -550,6 +565,7 @@ def register_core_routes(app_routes: list, *, runner: Any, cache: SwrCache, hub:
     app_routes.extend([
         Route("/health", health, methods=["GET"]),
         Route("/api/pairing", pairing, methods=["GET"]),
+        Route("/api/restart", restart_gateway_route, methods=["POST"]),
         Route("/api/sessions", list_sessions, methods=["GET"]),
         Route("/api/sessions/delete", delete_session, methods=["POST"]),
         Route("/api/threads", threads_list, methods=["GET"]),

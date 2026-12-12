@@ -11,6 +11,47 @@ from agent.turn_retry_state import TurnRetryState
 logger = logging.getLogger(__name__)
 
 
+def codex_turn_pristine(agent: Any, messages: Any, user_index: Any) -> bool:
+    """Fail closed unless the caller supplies the authoritative current-turn boundary."""
+    if getattr(agent, "_interrupt_requested", False) is True:
+        return False
+    streamed = getattr(agent, "_current_streamed_assistant_text", "")
+    if isinstance(streamed, str) and streamed:
+        return False
+    if not isinstance(messages, list) or not isinstance(user_index, int) or not 0 <= user_index < len(messages):
+        return False
+    if not isinstance(messages[user_index], dict) or messages[user_index].get("role") != "user":
+        return False
+    relevant = messages[user_index + 1:]
+    return not any(isinstance(row, dict) and (row.get("role") in {"assistant", "tool"} or row.get("tool_calls"))
+                   for row in relevant)
+
+
+def codex_quota_retry_allowed(agent: Any, context: Any, messages: Any, user_index: Any = None) -> bool:
+    """Only a structured account quota rejection can move a pristine turn to another login."""
+    return (isinstance(context, dict)
+            and str(context.get("reason") or "").strip().lower() == "usage_limit_reached"
+            and "unknown_execution" not in str(context.get("message") or "").lower()
+            and codex_turn_pristine(agent, messages, user_index))
+
+
+def codex_failure_result(messages: Any, api_call_count: Any, *, quota: bool, unsafe: bool = False,
+                         delivered: Any = None) -> dict[str, Any]:
+    if quota and unsafe:
+        message = "ChatGPT usage limit reached after work began. Review the conversation before retrying."
+    elif quota:
+        message = "ChatGPT usage limit reached. No eligible account was found, or the automatic retry was already used. Retry after the limit resets."
+    else:
+        message = "ChatGPT could not complete this request. Check the error and try again."
+    result = {"final_response": message, "messages": messages, "api_calls": api_call_count,
+              "completed": False, "failed": True, "error": message,
+              "failure_reason": "provider_quota_limit" if quota else "provider_error", "failure_retryable": True}
+    if isinstance(delivered, str) and delivered.strip():
+        result["final_response"] = f"{delivered.strip()}\n\n{message}"
+        result["partial"] = True
+    return result
+
+
 def _is_codex_token_expired(agent: Any, api_error: Exception) -> bool:
     """401 ``token_expired`` from the Codex backend (#88510). It rejects a stale replayed
     ``encrypted_content`` blob with this auth signature, so a persisted session loops on "sign

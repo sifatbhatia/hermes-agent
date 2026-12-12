@@ -141,6 +141,7 @@ def check_api_response(
             api_call_count=api_call_count, api_request_id=api_request_id,
             api_start_time=api_start_time, api_duration=api_duration,
             effective_task_id=effective_task_id, turn_id=turn_id,
+            current_turn_user_idx=current_turn_user_idx,
         )
         thinking_spinner = _iv.thinking_spinner
         active_system_prompt = _iv.active_system_prompt
@@ -249,7 +250,7 @@ def retry_invalid_response(
     messages: Any, api_messages: Any, api_kwargs: Any, active_system_prompt: Any,
     conversation_history: Any, retry_count: Any, max_retries: Any, compression_attempts: Any,
     api_call_count: Any, api_request_id: Any, api_start_time: Any, api_duration: Any,
-    effective_task_id: Any, turn_id: Any,
+    effective_task_id: Any, turn_id: Any, current_turn_user_idx: Any = None,
 ) -> InvalidResponseVerdict:
     """Malformed/empty provider response: fire the error hook, stop the spinner, eager
     fallback (empty responses often mean rate limiting), terminal result at max retries,
@@ -257,7 +258,7 @@ def retry_invalid_response(
     from agent.conversation_loop import _arm_fallback_restart
     from agent.retry_utils import jittered_backoff
     from agent.turn_recovery import describe_invalid_response, interruptible_backoff_sleep
-    from agent.turn_recovery_codex import classify_codex_soft_failure
+    from agent.turn_recovery_codex import classify_codex_soft_failure, codex_failure_result, codex_quota_retry_allowed
 
     def _verdict(action: str, result: Optional[dict[str, Any]] = None) -> InvalidResponseVerdict:
         return InvalidResponseVerdict(
@@ -282,6 +283,20 @@ def retry_invalid_response(
     # pool-recoverable reasons FIRST (a healthy sibling account beats burning cross-provider
     # fallback); content-policy and other failures keep the fallback/retry path (#24159).
     _soft, _soft_ctx = classify_codex_soft_failure(agent, response)
+    if _soft is not None and getattr(agent, "provider", "") == "openai-codex":
+        quota = (str(getattr(response, "status", "") or "").strip().lower() == "failed"
+                 and str(_soft_ctx.get("reason") or "").strip().lower() == "usage_limit_reached")
+        safe = quota and codex_quota_retry_allowed(agent, _soft_ctx, messages, current_turn_user_idx)
+        if safe and not _retry.codex_quota_rotation_attempted:
+            _retry.codex_quota_rotation_attempted = True
+            recovered, _retry.has_retried_429 = agent._recover_with_credential_pool(
+                status_code=429, has_retried_429=_retry.has_retried_429,
+                classified_reason=FailoverReason.rate_limit, error_context=_soft_ctx,
+            )
+            if recovered:
+                return _verdict("continue")
+        return _verdict("return", codex_failure_result(messages, api_call_count, quota=quota, unsafe=quota and not safe,
+                                                        delivered=getattr(agent, "_current_streamed_assistant_text", None)))
     if _soft is not None and (_soft.reason in (FailoverReason.rate_limit, FailoverReason.billing) or _soft.is_auth):
         _recovered, _retry.has_retried_429 = agent._recover_with_credential_pool(
             status_code=None, has_retried_429=_retry.has_retried_429, classified_reason=_soft.reason,

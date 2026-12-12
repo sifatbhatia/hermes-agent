@@ -38,6 +38,21 @@ def test_installing_a_real_skill_still_moves_the_epoch(home):
     assert bot_mode_probe.capability_fingerprint(home) != before
 
 
+def test_installing_a_real_skill_in_default_profile_moves_named_bot_epoch(home, monkeypatch):
+    root = home
+    bot = root / "profiles" / "bot"
+    bot.mkdir(parents=True)
+    (root / "config.yaml").write_text("{}\n", encoding="utf-8")
+    (bot / "config.yaml").write_text("{}\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(root))
+
+    before = bot_mode_probe.capability_fingerprint(bot)
+
+    _install(root, "main-only", "main-only")
+
+    assert bot_mode_probe.capability_fingerprint(bot) != before
+
+
 def test_archiving_a_skill_does_not_move_the_epoch(home):
     _install(home, "web/scraping", "scraping")
     _install(home, "web/keep", "keep")

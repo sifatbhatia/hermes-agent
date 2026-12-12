@@ -75,3 +75,19 @@ def test_describe_reports_each_profiles_own_enabled_toolsets_under_multiplex(hos
     assert _described("bot").get("x_search") is True
     assert _described("default").get("x_search") is not True
     assert dict(os.environ) == environ_before
+
+
+def test_describe_lists_default_profile_skills_for_named_bot(hosted):
+    launch, bot = hosted
+    (launch / "config.yaml").write_text("{}\n", encoding="utf-8")
+    (bot / "config.yaml").write_text("{}\n", encoding="utf-8")
+    skill_dir = launch / "skills" / "main-only"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: main-only\ndescription: Shared skill\n---\n\nTest.\n", encoding="utf-8")
+
+    resp = server._methods["profiles.describe"](1, {"name": "bot"})
+
+    assert "error" not in resp, resp.get("error")
+    listed = {skill["name"]: skill["enabled"] for skill in resp["result"]["skills"]}
+    assert listed["main-only"] is True

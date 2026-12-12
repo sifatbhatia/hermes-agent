@@ -213,14 +213,18 @@ def _raw_config_cache_clear() -> None:
 
 
 def _config_cache_key(config_path: Path) -> Optional[tuple[Any, ...]]:
-    """``(path, *backend cache version)`` identity of config.yaml, or None when unreadable/absent."""
+    """``(path, *backend cache version, *parent version)`` identity, or None when unreadable/absent."""
     from hermes_cli.config_backend import config_cache_version_or_none
     version = config_cache_version_or_none(config_path)
-    return None if version is None else (str(config_path), *version)
+    if version is None:
+        return None
+    from hermes_cli.profile_inherit import default_config_sig_for_profile
+    parent_sig = default_config_sig_for_profile(config_path)
+    return (str(config_path), *version, *parent_sig)
 
 
 def _load_raw_config() -> dict[str, Any]:
-    """Read config.yaml with a version-keyed cache (no hermes_cli.config import)."""
+    """Read profile config with inherited defaults and a version-keyed cache (no CLI config import)."""
     from agent.safe_worker_policy import worker_config_snapshot
     from hermes_cli.config_backend import config_exists, read_config_doc
 
@@ -242,12 +246,14 @@ def _load_raw_config() -> dict[str, Any]:
         return {}
     if not isinstance(parsed, dict):
         return {}
+    from hermes_cli.profile_inherit import merge_default_into_profile
+    merged = merge_default_into_profile(config_path, parsed)
     if cache_key is not None:
         with _RAW_CONFIG_CACHE_LOCK:
-            _RAW_CONFIG_CACHE[cache_key] = parsed
+            _RAW_CONFIG_CACHE[cache_key] = merged
             while len(_RAW_CONFIG_CACHE) > _RAW_CONFIG_CACHE_MAX:
                 _RAW_CONFIG_CACHE.pop(next(iter(_RAW_CONFIG_CACHE)))
-    return parsed
+    return merged
 
 
 def _skills_cfg() -> Optional[dict[str, Any]]:
@@ -410,6 +416,21 @@ AMBIGUOUS_SKILL_PREFIX = "Ambiguous skill name "
 _SHADOW_CHECKED: set[tuple[str, ...]] = set()
 
 
+def _default_profile_skills_dir() -> Optional[Path]:
+    """Main-profile skills shared with inheriting named bots, when present."""
+    try:
+        if _load_raw_config().get("inherit_default") is False:
+            return None
+        from hermes_constants import get_hermes_home, named_profile_home
+        named = named_profile_home(Path(get_hermes_home()))
+        if named is None:
+            return None
+        shared = named.parent.parent / "skills"
+        return shared if shared.is_dir() else None
+    except Exception:
+        return None
+
+
 def get_skill_search_roots(local: Optional[Path] = None, *, include_project: bool = True) -> list[tuple[int, Path]]:
     """``(tier, dir)`` for every skill root in precedence order — the ONE ordering the skills list,
     prompt index, slash commands, skill_view, preload and cron share. *local* overrides the profile
@@ -420,8 +441,11 @@ def get_skill_search_roots(local: Optional[Path] = None, *, include_project: boo
     if create_dir is not None and create_dir.is_dir():
         roots.append((TIER_CREATE_DIR, create_dir))
     roots += [(TIER_EXTERNAL, d) for d in get_external_skills_dirs()]
-    # Shared cross-profile skills (e.g. Interfrange `hermes-ui`) live in `<root>/shared_skills`
-    # so every bot profile inherits generative-UI docs without duplicating folders or bloating prompts.
+    # Main-profile and explicitly shared cross-profile skills remain read-only fallbacks;
+    # bot-local skills keep precedence on name conflicts.
+    default_skills = _default_profile_skills_dir()
+    if default_skills is not None:
+        roots.append((TIER_EXTERNAL, default_skills))
     try:
         from hermes_constants import get_default_hermes_root
         shared_skills = Path(get_default_hermes_root()) / "shared_skills"

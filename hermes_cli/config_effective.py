@@ -132,11 +132,14 @@ def load_user_config_effective(config_path: Optional[Path] = None, *, fail_close
                 raise TypeError("config.yaml root is not a mapping")
             root_is_mapping = True
 
-        env_snapshot = _config._env_ref_snapshot(raw)
+        from hermes_cli.profile_inherit import merge_default_into_profile
+
+        inherited_raw = merge_default_into_profile(config_path, raw)
+        env_snapshot = _config._env_ref_snapshot(inherited_raw)
         managed = managed_scope.load_managed_config()
         if managed:
             _config._env_ref_snapshot(managed, env_snapshot)
-        effective = _effective(raw)
+        effective = _effective(inherited_raw)
         # A recovered result is never cached under the corrupt file's signature: a later
         # ``fail_closed`` caller must still see the parse error, not a cache hit.
         if cache_sig is not None and not recovered:
