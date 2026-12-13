@@ -147,6 +147,10 @@ def _provider_row(raw: Any) -> dict[str, Any]:
         "name": str(p.get("name") or p.get("slug") or ""),
         "authenticated": p.get("authenticated") is True,
         "models": models,
+        # Per-model picker metadata (reasoning levels, the account's real context budget, whether
+        # thinking can be turned off). The apps show the context and thinking controls from this, so
+        # dropping it here made the bot picker guess.
+        "capabilities": p.get("capabilities") if isinstance(p.get("capabilities"), dict) else None,
         "modelCount": int(p.get("model_count") or len(models)),
         "isDefault": p.get("is_current") is True,
         "isUserDefined": p.get("is_user_defined") is True or str(p.get("source") or "") == "user-config",
