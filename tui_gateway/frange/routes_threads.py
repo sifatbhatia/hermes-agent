@@ -777,9 +777,30 @@ def register_thread_routes(app_routes: list, *, cache: SwrCache, hub: FrangePush
             payload: dict[str, Any] = {"model": str(body.get("model") or "")}
             if body.get("provider"):
                 payload["provider"] = str(body["provider"])
+            # The reasoning level picked beside the model lands in the same fenced mutation, so the two
+            # can never disagree. A level the route refuses fails the pick instead of being ignored.
+            reasoning = body.get("reasoning")
+            if isinstance(reasoning, str) and reasoning.strip():
+                payload["reasoning"] = reasoning.strip()
             res = await mutate_session(rec["sessionId"], "model", payload, profile=rec.get("profile"))
             if rec.get("fusion"):
                 get_registry().set_fusion(rec["sessionId"], None)
+            return JSONResponse(res)
+        except Exception as exc:
+            return JSONResponse({"error": friendly_error_message(exc)}, status_code=502)
+
+    async def thread_reasoning_post(req: Request) -> JSONResponse:
+        """Change only the thinking level. No `effort` (or null) hands it back to the profile."""
+        try:
+            body = await req.json()
+            tid = str(body.get("threadId") or "").strip()
+            rec = get_registry().get(tid) or {}
+            if rec.get("agent"):
+                return JSONResponse({"error": "This agent does not offer reasoning control yet"}, status_code=400)
+            rec = await ensure_thread_record(tid)
+            effort = body.get("effort")
+            payload = {"effort": effort.strip() if isinstance(effort, str) and effort.strip() else None}
+            res = await mutate_session(rec["sessionId"], "reasoning", payload, profile=rec.get("profile"))
             return JSONResponse(res)
         except Exception as exc:
             return JSONResponse({"error": friendly_error_message(exc)}, status_code=502)
@@ -968,6 +989,7 @@ def register_thread_routes(app_routes: list, *, cache: SwrCache, hub: FrangePush
         Route("/api/threads/tool-result", tool_result_get, methods=["GET"]),
         Route("/api/threads/model", thread_model_get, methods=["GET"]),
         Route("/api/threads/model", thread_model_post, methods=["POST"]),
+        Route("/api/threads/reasoning", thread_reasoning_post, methods=["POST"]),
         Route("/api/fusion/status", fusion_status, methods=["GET"]),
         Route("/api/threads/fusion", thread_fusion_post, methods=["POST"]),
         Route("/api/threads/steer", thread_steer, methods=["POST"]),

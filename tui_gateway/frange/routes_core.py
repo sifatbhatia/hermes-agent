@@ -46,6 +46,58 @@ PROVIDER_ENV_KEY = {
 }
 
 
+# The effort ladder `hermes_constants.VALID_REASONING_EFFORTS` plus `none`, which the gateway also
+# accepts (it disables thinking). Anything else is refused rather than stored as a level no turn reads.
+REASONING_LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+# Below this a pin is a typo, not a budget: every current model clears it comfortably.
+MIN_CONTEXT_PIN = 4_096
+
+
+def check_reasoning_setting(body: dict[str, Any]) -> str | None:
+    """Validated `reasoningEffort` from a bot-config body: a level, or None to clear it."""
+    if "reasoningEffort" not in body:
+        return None
+    raw = body.get("reasoningEffort")
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return None
+    if not isinstance(raw, str) or raw.strip().lower() not in REASONING_LEVELS:
+        raise ValueError(f"reasoningEffort must be one of {', '.join(REASONING_LEVELS)}")
+    return raw.strip().lower()
+
+
+def check_context_setting(body: dict[str, Any]) -> int | None:
+    """Validated `contextLength` from a bot-config body: a token count, or None to clear the pin."""
+    if "contextLength" not in body:
+        return None
+    raw = body.get("contextLength")
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < MIN_CONTEXT_PIN:
+        raise ValueError(f"contextLength must be a whole number of tokens, at least {MIN_CONTEXT_PIN}")
+    return raw
+
+
+def _write_reasoning_setting(cfg: dict[str, Any], level: str | None) -> None:
+    """Store (or clear) `agent.reasoning_effort`, leaving every other agent key alone."""
+    agent = cfg.get("agent") if isinstance(cfg.get("agent"), dict) else {}
+    if level is None:
+        agent.pop("reasoning_effort", None)
+    else:
+        agent["reasoning_effort"] = level
+    if agent:
+        cfg["agent"] = agent
+    else:
+        cfg.pop("agent", None)
+
+
+def _write_context_setting(model: dict[str, Any], tokens: int | None) -> None:
+    """Store (or clear) the `model.context_length` pin for the profile's configured default model."""
+    if tokens is None:
+        model.pop("context_length", None)
+    else:
+        model["context_length"] = tokens
+
+
 def _hermes_root() -> Path:
     try:
         from hermes_constants import get_default_hermes_root
@@ -320,14 +372,21 @@ def register_core_routes(app_routes: list, *, runner: Any, cache: SwrCache, hub:
             cfg = _read_yaml(home / "config.yaml")
             root_cfg = _read_yaml(_hermes_root() / "config.yaml")
             model = cfg.get("model") if isinstance(cfg.get("model"), dict) else {}
+            agent = cfg.get("agent") if isinstance(cfg.get("agent"), dict) else {}
             soul_path = home / "SOUL.md"
             soul = soul_path.read_text(encoding="utf-8") if soul_path.is_file() else ""
             fbs = cfg.get("fallback_providers") if isinstance(cfg.get("fallback_providers"), list) else []
+            effort = agent.get("reasoning_effort")
+            ctx = model.get("context_length")
             return {
                 "profile": profile,
                 "provider": str(model.get("provider") or ""),
                 "model": str(model.get("default") or ""),
                 "baseUrl": str(model.get("base_url") or ""),
+                # The profile's own thinking level and context pin, so the app can show and edit what
+                # every turn for this bot runs on rather than guessing from the model id.
+                "reasoningEffort": effort.strip().lower() if isinstance(effort, str) and effort.strip() else "",
+                "contextLength": ctx if isinstance(ctx, int) and not isinstance(ctx, bool) and ctx > 0 else None,
                 "fallbackProviders": [
                     {"provider": str(f.get("provider") or ""), "model": str(f.get("model") or "")}
                     for f in fbs if isinstance(f, dict)
@@ -343,6 +402,10 @@ def register_core_routes(app_routes: list, *, runner: Any, cache: SwrCache, hub:
             body = await req.json()
             profile = str(body.get("profile") or "").strip()
             home = _profile_home(profile)
+            # Both settings are validated before anything is written, so a bad effort never leaves a
+            # half-saved bot (SOUL updated, model refused, or the reverse).
+            check_reasoning_setting(body)
+            check_context_setting(body)
 
             def _write_bot() -> None:
                 home.mkdir(parents=True, exist_ok=True)
@@ -369,6 +432,10 @@ def register_core_routes(app_routes: list, *, runner: Any, cache: SwrCache, hub:
                         for f in body["fallbackProviders"]
                         if isinstance(f, dict) and str(f.get("provider") or "").strip() and str(f.get("model") or "").strip()
                     ]
+                if "reasoningEffort" in body:
+                    _write_reasoning_setting(cfg, check_reasoning_setting(body))
+                if "contextLength" in body:
+                    _write_context_setting(cfg.setdefault("model", model), check_context_setting(body))
                 _atomic_write(cfg_path, yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True, width=1000))
                 if isinstance(body.get("seatable"), bool) and profile != "default":
                     _set_seatable(_hermes_root(), profile, body["seatable"])
@@ -398,14 +465,22 @@ def register_core_routes(app_routes: list, *, runner: Any, cache: SwrCache, hub:
             fbs = body.get("fallbackProviders")
             if not isinstance(fbs, list):
                 fbs = [{"provider": "openai-codex", "model": "gpt-6-luna"}]
+            effort = check_reasoning_setting(body)
+            context_tokens = check_context_setting(body)
 
             def _create_sync() -> None:
                 home.mkdir(parents=True, exist_ok=True)
                 _atomic_write(home / "SOUL.md", soul + "\n")
                 cfg = {
-                    "model": {"provider": provider, "default": model, **({"base_url": base_url} if base_url else {})},
+                    "model": {
+                        "provider": provider, "default": model,
+                        **({"base_url": base_url} if base_url else {}),
+                        **({"context_length": context_tokens} if context_tokens else {}),
+                    },
                     "fallback_providers": fbs,
                 }
+                if effort:
+                    _write_reasoning_setting(cfg, effort)
                 _atomic_write(home / "config.yaml", yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True, width=1000))
                 if provider in PROVIDER_ENV_KEY:
                     _copy_env_key(_hermes_root(), home, PROVIDER_ENV_KEY[provider])
