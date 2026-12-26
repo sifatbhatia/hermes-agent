@@ -420,11 +420,14 @@ def register_core_routes(app_routes: list, *, runner: Any, cache: SwrCache, hub:
             check_context_setting(body)
 
             def _write_bot() -> None:
+                cfg_path = home / "config.yaml"
+                cfg = _read_yaml(cfg_path)
+                update_rooms = isinstance(body.get("seatable"), bool) and profile != "default"
+                if update_rooms:
+                    _read_yaml(_hermes_root() / "config.yaml")
                 home.mkdir(parents=True, exist_ok=True)
                 if isinstance(body.get("soul"), str):
                     _atomic_write(home / "SOUL.md", body["soul"])
-                cfg_path = home / "config.yaml"
-                cfg = _read_yaml(cfg_path)
                 model = cfg.get("model") if isinstance(cfg.get("model"), dict) else {}
                 if isinstance(body.get("provider"), str) and body["provider"].strip():
                     prov = body["provider"].strip()
@@ -449,7 +452,7 @@ def register_core_routes(app_routes: list, *, runner: Any, cache: SwrCache, hub:
                 if "contextLength" in body:
                     _write_context_setting(cfg.setdefault("model", model), check_context_setting(body))
                 _atomic_write(cfg_path, yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True, width=1000))
-                if isinstance(body.get("seatable"), bool) and profile != "default":
+                if update_rooms:
                     _set_seatable(_hermes_root(), profile, body["seatable"])
 
             await asyncio.to_thread(_write_bot)
@@ -481,6 +484,8 @@ def register_core_routes(app_routes: list, *, runner: Any, cache: SwrCache, hub:
             context_tokens = check_context_setting(body)
 
             def _create_sync() -> None:
+                if seatable:
+                    _read_yaml(_hermes_root() / "config.yaml")
                 home.mkdir(parents=True, exist_ok=True)
                 _atomic_write(home / "SOUL.md", soul + "\n")
                 cfg = {
