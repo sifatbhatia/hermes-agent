@@ -41,13 +41,17 @@ def _profile_home(profile: str | None) -> Path:
 
 
 def _read_yaml(path: Path) -> dict[str, Any]:
-    if not path.is_file():
-        return {}
     try:
-        loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
-        return loaded if isinstance(loaded, dict) else {}
-    except Exception:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
         return {}
+    # Never turn a malformed existing config into an empty settings update.
+    data = yaml.safe_load(text)
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError("Expected a settings mapping")
+    return data
 
 
 def _atomic_write(path: Path, text: str) -> None:

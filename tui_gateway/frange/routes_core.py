@@ -138,13 +138,17 @@ def _clean_note(val: Any) -> Any:
 
 
 def _read_yaml(path: Path) -> dict[str, Any]:
-    if not path.is_file():
-        return {}
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except Exception:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
         return {}
+    # Never turn a malformed existing config into an empty settings update.
+    data = yaml.safe_load(text)
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError("Expected a settings mapping")
+    return data
 
 
 def _is_seatable(root_cfg: dict[str, Any], profile: str) -> bool:
