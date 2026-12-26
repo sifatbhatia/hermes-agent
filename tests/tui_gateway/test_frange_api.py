@@ -25,13 +25,23 @@ def test_turn_admission_and_recovery(tmp_path, monkeypatch):
     monkeypatch.setattr(agui, "get_transport", lambda: transport)
     submissions = []
 
+    def find(**key):
+        assert key["principal_id"] == "owner" and key["session_id"] == "s"
+        if len(submissions) == 2:
+            assert key["request_id"] == submissions[0]["submission_id"]
+            return SimpleNamespace(admission_id="a")
+
+    store = SimpleNamespace(admissions=SimpleNamespace(find=find))
+    conn = SimpleNamespace(authority=SimpleNamespace(persistence=store), actor=SimpleNamespace(subject="owner"))
+    monkeypatch.setattr(agui, "ensure_authority_connection", lambda: (conn, transport))
+
     async def subscribe(*args, **kwargs):
         pass
 
     async def dispatch(method, params, **kwargs):
         assert params["session_id"] == "s"
         if method == "prompt.submit":
-            submissions.append(params["submission_id"])
+            submissions.append(params)
             if len(submissions) == 1:
                 raise RuntimeError("rejected")
             return {"admission_id": "a", "status": "terminal"}
@@ -50,6 +60,9 @@ def test_turn_admission_and_recovery(tmp_path, monkeypatch):
         accepted = client.post("/copilotkit", json=body).text
         assert "RUN_STARTED" in accepted and '"admissionId":"a"' in accepted
         assert len(submissions) == 2 and submissions[0] == submissions[1]
+        replay = client.post("/copilotkit", json=body).text
+        assert '"admissionId":"a"' in replay and "RUN_FINISHED" not in replay
+        assert len(submissions) == 2
         status = client.post("/api/threads/open", json={
             "sessionId": "t", "statusOnly": True, "admissionId": "a",
         }).json()
