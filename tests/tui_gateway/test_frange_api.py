@@ -14,6 +14,72 @@ from tui_gateway.frange.presence import collect_bot_presence
 from tui_gateway.frange.widgets import render_widget_card, split_cards_and_text
 
 
+def test_turn_admission_and_recovery(tmp_path, monkeypatch):
+    from tui_gateway.frange import agui, routes_threads, state
+
+    monkeypatch.setenv("FRANGE_BRIDGE_DATA_DIR", str(tmp_path))
+    registry = state.ThreadRegistry(tmp_path / "threads.json")
+    registry.put({"threadId": "t", "sessionId": "s"})
+    monkeypatch.setattr(state, "_REGISTRY", registry)
+    transport = SimpleNamespace(on_frame=lambda callback: lambda: None)
+    monkeypatch.setattr(agui, "get_transport", lambda: transport)
+    submissions = []
+
+    async def subscribe(*args, **kwargs):
+        pass
+
+    async def dispatch(method, params, **kwargs):
+        assert params["session_id"] == "s"
+        if method == "prompt.submit":
+            submissions.append(params["submission_id"])
+            if len(submissions) == 1:
+                raise RuntimeError("rejected")
+            return {"admission_id": "a", "status": "terminal"}
+        assert method == "prompt.receipt" and params["admission_id"] == "a"
+        return {"admission_id": "a", "status": "started"}
+
+    monkeypatch.setattr(agui, "ensure_subscribed", subscribe)
+    monkeypatch.setattr(agui, "dispatch_rpc", dispatch)
+    monkeypatch.setattr(routes_threads, "dispatch_rpc", dispatch)
+    runner = SimpleNamespace(session_authority=SimpleNamespace(sessions={}), _profile_authorities={})
+    app, _ = create_frange_app(runner=runner, token="tok", port=8788)
+    body = {"threadId": "t", "runId": "r", "messages": [{"role": "user", "content": "hello"}]}
+    with TestClient(app, headers={"Authorization": "Bearer tok"}) as client:
+        rejected = client.post("/copilotkit", json=body).text
+        assert "RUN_ERROR" in rejected and "RUN_STARTED" not in rejected
+        accepted = client.post("/copilotkit", json=body).text
+        assert "RUN_STARTED" in accepted and '"admissionId":"a"' in accepted
+        assert len(submissions) == 2 and submissions[0] == submissions[1]
+        status = client.post("/api/threads/open", json={
+            "sessionId": "t", "statusOnly": True, "admissionId": "a",
+        }).json()
+        assert status["running"] and status["admissionId"] == "a"
+
+
+def test_recent_sessions_merge_live_picker_once(tmp_path, monkeypatch):
+    monkeypatch.setenv("FRANGE_BRIDGE_DATA_DIR", str(tmp_path))
+    calls = []
+
+    async def dispatch(method, params):
+        calls.append((method, params))
+        if params.get("scope") == "stored":
+            return {"sessions": [{"id": "s", "title": "Stored", "last_active_at": 1}]}
+        return {"sessions": [{"id": "s", "running": True, "last_active_at": 5}]}
+
+    monkeypatch.setattr("tui_gateway.frange.routes_core.dispatch_rpc", dispatch)
+    runner = SimpleNamespace(session_authority=SimpleNamespace(sessions={}), _profile_authorities={})
+    app, _ = create_frange_app(runner=runner, token="tok", port=8788)
+    with TestClient(app, headers={"Authorization": "Bearer tok"}) as client:
+        page = client.get("/api/sessions?limit=50").json()
+        assert client.get("/api/sessions?limit=50").json() == page
+    assert page["livePicker"] is True
+    assert len(page["sessions"]) == 1
+    row = page["sessions"][0]
+    assert (row["title"], row["running"], row["last_active_at"]) == ("Stored", True, 5)
+    assert len(calls) == 2
+    assert ("session.list", {"limit": 200, "picker": True}) in calls
+
+
 def test_collect_bot_presence_ranks_states_in_memory():
     auth_default = SimpleNamespace(
         profile_id="/home/hermes",
@@ -82,6 +148,11 @@ def test_widget_directive_and_fence_render_to_frange_cards(tmp_path: Path):
 
 
 def test_frange_app_auth_health_presence_and_copilotkit_info(tmp_path: Path, monkeypatch):
+    from tui_gateway.frange import state
+
+    registry = state.ThreadRegistry(tmp_path / "threads.json")
+    registry.put({"threadId": "devon-thread", "sessionId": "s1", "profile": "devon"})
+    monkeypatch.setattr(state, "_REGISTRY", registry)
     monkeypatch.setenv("FRANGE_BRIDGE_DATA_DIR", str(tmp_path))
     runner = SimpleNamespace(
         session_authority=SimpleNamespace(profile_id="/home/hermes", sessions={}),

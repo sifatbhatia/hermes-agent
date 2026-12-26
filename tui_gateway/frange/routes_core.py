@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-import yaml
+import hermes_yaml as yaml
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
@@ -251,17 +251,23 @@ def register_core_routes(app_routes: list, *, runner: Any, cache: SwrCache, hub:
             live_task = (
                 asyncio.sleep(0, result=None)
                 if cursor
-                else dispatch_rpc("session.list", {"limit": 200})
+                else dispatch_rpc("session.list", {"limit": 200, "picker": True})
             )
             stored, live = await asyncio.gather(stored_task, live_task, return_exceptions=True)
             if isinstance(stored, Exception):
                 raise stored
             sessions = list((stored or {}).get("sessions") or [])
             if isinstance(live, dict):
-                seen = {s.get("id") for s in sessions}
+                by_id = {s["id"]: s for s in sessions if s.get("id")}
                 ql = query.lower() if query else None
                 for s in live.get("sessions") or []:
-                    if s.get("id") in seen:
+                    existing = by_id.get(s.get("id"))
+                    if existing is not None:
+                        if s.get("running") is not None:
+                            existing["running"] = s["running"]
+                        existing["last_active_at"] = max(
+                            existing.get("last_active_at") or 0, s.get("last_active_at") or 0
+                        )
                         continue
                     if ql and ql not in f"{s.get('title') or ''} {s.get('preview') or ''}".lower():
                         continue
@@ -285,7 +291,9 @@ def register_core_routes(app_routes: list, *, runner: Any, cache: SwrCache, hub:
                 if row.get("message_count") == 0 and not row.get("running") and not row.get("title") and not row.get("preview"):
                     continue
                 cleaned.append(row)
-            return {"sessions": cleaned, "next_cursor": (stored or {}).get("next_cursor")}
+            # Tell clients they can skip their legacy follow-up session.list RPC.
+            return {"sessions": cleaned, "next_cursor": (stored or {}).get("next_cursor"),
+                    "livePicker": isinstance(live, dict) and isinstance(live.get("sessions"), list)}
 
         try:
             payload = (

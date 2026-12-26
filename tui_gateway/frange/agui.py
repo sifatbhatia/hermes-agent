@@ -740,7 +740,8 @@ def register_agui_routes(app_routes: list, *, cache: SwrCache, hub: FrangePushHu
 
         async def _stream() -> AsyncIterator[str]:
             started = time.perf_counter()
-            yield _sse({"type": "RUN_STARTED", "threadId": thread_id, "runId": run_id, "timestamp": _now_ms()})
+            submission_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"interfrange/{thread_id}/{run_id}"))
+            fusion_event = None
 
             reg = get_registry()
             rec = await ensure_thread_record(thread_id)
@@ -776,7 +777,7 @@ def register_agui_routes(app_routes: list, *, cache: SwrCache, hub: FrangePushHu
                 decision = await decide_fusion_route(last_user_content, ctx_rows, resolve_fusion_key())
                 selected = fusion_cfg[decision["route"]]
                 await mutate_session(session_id, "model", selected, profile=profile)
-                yield _sse({
+                fusion_event = _sse({
                     "type": "CUSTOM",
                     "name": "hermes.fusion.route",
                     "value": {**decision, **selected},
@@ -825,7 +826,7 @@ def register_agui_routes(app_routes: list, *, cache: SwrCache, hub: FrangePushHu
                 async def _submit() -> dict[str, Any]:
                     return await dispatch_rpc(
                         "prompt.submit",
-                        {"session_id": session_id, "text": prompt_text, "submission_id": str(uuid.uuid4())},
+                        {"session_id": session_id, "text": prompt_text, "submission_id": submission_id},
                         profile=profile,
                     )
 
@@ -842,6 +843,15 @@ def register_agui_routes(app_routes: list, *, cache: SwrCache, hub: FrangePushHu
                         raise
 
                 admission_id = str((receipt or {}).get("admission_id") or "")
+                if not admission_id:
+                    raise RuntimeError("Hermes did not confirm prompt admission")
+                yield _sse({"type": "RUN_STARTED", "threadId": thread_id, "runId": run_id,
+                            "admissionId": admission_id, "timestamp": _now_ms()})
+                if fusion_event:
+                    yield fusion_event
+                if receipt.get("status") == "terminal":
+                    # A replay has no future frames. EOF triggers history recovery.
+                    return
                 translator = AguiTurnTranslator(session_id, admission_id)
 
                 # Emit any already-open HITL requests for this session

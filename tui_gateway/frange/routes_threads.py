@@ -430,7 +430,7 @@ def _clean_user_message(text: str) -> str:
     body = "\n".join(out_lines).strip()
     media_block = "\n".join(media_lines).strip()
     if media_block:
-        return f"{body}\n{media_block}".strip() if body else media_block
+        return f"{body}\n\n{media_block}".strip() if body else media_block
     return body
 
 
@@ -656,6 +656,17 @@ def register_thread_routes(app_routes: list, *, cache: SwrCache, hub: FrangePush
             if rec.get("agent"):
                 return JSONResponse(external_agents.open(sid, status_only=status_only))
             profile = rec.get("profile")
+            admission = body.get("admissionId")
+            if status_only and admission:
+                session_id = rec.get("sessionId") or sid
+                receipt = await dispatch_rpc("prompt.receipt", {
+                    "session_id": session_id, "admission_id": admission,
+                }, profile=profile)
+                if (receipt.get("admission_id") != admission
+                        or receipt.get("status") not in ("queued", "started", "terminal")):
+                    return JSONResponse({"error": "Turn status unavailable"}, status_code=503)
+                return JSONResponse({"threadId": sid, "sessionId": session_id, "messages": [],
+                                     "running": receipt["status"] != "terminal", "admissionId": admission})
             resumed = await dispatch_rpc(
                 "session.resume",
                 {"session_id": rec.get("sessionId") or sid, "omit_messages": True},

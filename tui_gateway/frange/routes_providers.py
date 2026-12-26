@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-import yaml
+import hermes_yaml as yaml
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
