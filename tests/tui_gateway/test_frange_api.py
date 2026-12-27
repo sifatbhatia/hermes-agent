@@ -441,3 +441,15 @@ def test_paged_history_stops_at_compaction_and_keeps_tool_results(monkeypatch):
     assert result["toolCallId"] == call["toolCalls"][0]["id"] == "call"
     older, cursor, _ = asyncio.run(threads._history_page("s", None, 60, cursor))
     assert cursor is None and older == [{"role": "user", "text": "old"}]
+
+
+def test_paged_tool_results_survive_repeated_provider_ids(monkeypatch):
+    from tui_gateway.frange import routes_threads as threads
+
+    cache = {}
+    monkeypatch.setattr(threads, "store_tool_results", lambda sid, mapping: cache.update(mapping))
+    for text in ["new" * 400, "old" * 400]:
+        row = threads._paged_row({"role": "tool", "tool_call_id": "repeat", "text": text})
+        call, result = threads.to_agui_messages([row], "s", lazy_tools=True)
+        assert result["toolCallId"] == call["toolCalls"][0]["id"]
+    assert list(cache.values()) == ["new" * 400, "old" * 400]

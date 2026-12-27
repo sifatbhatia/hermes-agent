@@ -549,6 +549,18 @@ def to_agui_messages(rows: list[dict[str, Any]], session_id: str, *, lazy_tools:
     return out
 
 
+def _paged_row(row):
+    row = dict(row)
+    if row.get("row_id") is None:
+        row["row_id"] = str(uuid.uuid4())
+    if row.get("role") == "tool":
+        # Provider call IDs may repeat across turns. Keep lazy results distinct
+        # and reuse the same cache key when a page is read again.
+        key = json.dumps([row.get("tool_call_id"), row.get("text"), row.get("content")])
+        row["tool_call_id"] = f"history-{uuid.uuid5(uuid.NAMESPACE_URL, key)}"
+    return row
+
+
 async def _history_page(session_id, profile, limit, cursor=None, *, inline_images=True):
     params = {"session_id": session_id, "order": "latest", "limit": limit, "inline_images": inline_images}
     if cursor:
@@ -642,7 +654,7 @@ async def _adopt_resumed(
         rows, cursor, reset = await _history_page(sid, profile, history_limit, history_cursor)
         paging = {"historyCursor": cursor, "historyReset": reset}
         # Tool rows without a stored ID must not collide across pages.
-        rows = [row if row.get("row_id") is not None else {**row, "row_id": str(uuid.uuid4())} for row in rows]
+        rows = [_paged_row(row) for row in rows]
     else:
         rows = await _fetch_history_rows(sid, profile=profile)
     messages = to_agui_messages(rows, sid, lazy_tools=lazy_tools)
