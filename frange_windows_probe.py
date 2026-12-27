@@ -1,9 +1,11 @@
 """Isolated Windows probe for the recovery draft."""
 import os
 from pathlib import Path
+from queue import Queue
 import subprocess
 import sys
 import tempfile
+from threading import Event, Thread
 import time
 import uuid
 
@@ -100,10 +102,78 @@ def task(home):
         subprocess.run(command + ["/Delete", "/TN", name, "/F"], check=True)
 
 
+def live(home):
+    """Crash and drain a real, unpaired gateway in a disposable profile."""
+    from gateway.status import write_planned_stop_marker
+    from hermes_cli import frange
+
+    config = home / "config.yaml"
+    config.write_text("frange:\n  host: 127.0.0.1\ngateway:\n  multiplex_profiles: false\n")
+    healthy = home / "backups/frange/healthy.yaml"
+    children = []
+    result = Queue()
+    abort = Event()
+    env = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP")
+           if key in os.environ}
+    env.update(HERMES_HOME=str(home), HERMES_RUNTIME_DIR=str(home / "runtime"),
+               HERMES_COMPANION_DIR=str(home / "companion"), HOME=str(home),
+               USERPROFILE=str(home), HERMES_SUPERVISED_CHILD="1",
+               HERMES_GATEWAY_DETACHED="1", PYTHONIOENCODING="utf-8")
+
+    def launch():
+        if abort.is_set():
+            raise RuntimeError("Probe aborted")
+        child = subprocess.Popen([sys.executable, "-m", "hermes_cli.main", "gateway", "run"], env=env)
+        children.append(child)
+        return child
+
+    def run():
+        try:
+            result.put(frange.supervise(config, launch))
+        except Exception as error:
+            result.put(error)
+
+    def wait_for(predicate, description):
+        deadline = time.monotonic() + 85
+        while not predicate():
+            if not thread.is_alive() or time.monotonic() >= deadline:
+                raise RuntimeError(f"Did not observe {description}")
+            time.sleep(0.25)
+
+    thread = Thread(target=run, daemon=True)
+    thread.start()
+    try:
+        wait_for(lambda: len(children) == 1 and healthy.exists() and frange.ready(),
+                 "healthy snapshot from the first gateway")
+        initial = children[0]
+        config.write_text("frange: [")
+        initial.kill()
+        wait_for(lambda: len(children) == 2 and frange.ready(), "restarted gateway")
+        assert initial.returncode != 0
+        assert config.read_bytes() == healthy.read_bytes()
+        rejected, = home.glob("backups/frange/rejected-*.yaml")
+        assert rejected.read_text() == "frange: ["
+        print("PASS: actual gateway crash, healthy settings restored and new gateway ready")
+        replacement = children[1]
+        if sys.platform == "win32":
+            assert write_planned_stop_marker(replacement.pid)
+        else:
+            replacement.terminate()
+        assert result.get(timeout=40) == 0
+        assert len(children) == 2 and replacement.returncode == 0
+        print("PASS: actual gateway clean stop without a restart")
+    finally:
+        abort.set()
+        for child in children:
+            if child.poll() is None:
+                child.kill()
+        thread.join(timeout=10)
+
+
 if __name__ == "__main__":
     if sys.argv[1] == "gateway":
         gateway()
     else:
         with tempfile.TemporaryDirectory(prefix="Frange probe ") as folder:
             os.environ["HERMES_HOME"] = folder
-            {"task": task, "supervisor": supervisor}[sys.argv[1]](Path(folder))
+            {"task": task, "supervisor": supervisor, "live": live}[sys.argv[1]](Path(folder))

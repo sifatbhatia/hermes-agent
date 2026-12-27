@@ -36,3 +36,6 @@ jobs:
           cache-python: 'false'
       - shell: bash
         run: bash scripts/run_tests.sh tests/hermes_cli/test_frange.py tests/hermes_cli/test_gateway_windows.py
+      - name: Recover a real gateway in a disposable profile
+        shell: bash
+        run: '"$HERMES_PYTHON" -u frange_windows_probe.py live'
