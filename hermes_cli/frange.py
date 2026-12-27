@@ -1,6 +1,7 @@
 """Opt-in foreground launcher: python -m hermes_cli.frange.
 
 Use as the sole supervisor for the local Frange gateway on port 8788.
+Set FRANGE_RECOVERY=1 in the Windows logon environment for the installed Python gateway task.
 Only the launch profile's file-backed configuration participates in recovery.
 """
 from __future__ import annotations
@@ -15,7 +16,7 @@ import tempfile
 import time
 from urllib.request import ProxyHandler, build_opener
 
-from hermes_cli.config_backend import read_config_doc, supports_file_tooling
+from hermes_cli.config_backend import drop_other_access, read_config_doc, supports_file_tooling
 from hermes_constants import get_hermes_home
 
 log = logging.getLogger("frange.gateway")
@@ -67,6 +68,7 @@ def restore(config: Path, healthy: Path, failed: bytes) -> bool:
     if config.read_bytes() != failed:
         return False
     snapshot(config, saved)
+    drop_other_access(config)
     log.warning("Restored healthy gateway settings. Previous edit saved as %s", rejected.name)
     return True
 
@@ -135,7 +137,20 @@ def main() -> int:
     if not supports_file_tooling():
         return 78
     command = [sys.executable, "-m", "hermes_cli.main", "gateway", "run"]
-    return supervise(get_hermes_home() / "config.yaml", lambda: subprocess.Popen(command))
+    child_env = os.environ.copy()
+    child_env.pop("FRANGE_RECOVERY", None)
+    return supervise(get_hermes_home() / "config.yaml", lambda: subprocess.Popen(command, env=child_env))
+
+
+def run_logon_task() -> int:
+    # The installed Windows wrapper parks exit 78. Avoid stacking Task Scheduler's
+    # restart policy on top of the supervisor's retry budget.
+    try:
+        code = main()
+    except OSError:
+        log.exception("Unable to start Frange recovery")
+        return 78
+    return 78 if code else 0
 
 
 if __name__ == "__main__":

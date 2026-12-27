@@ -80,3 +80,35 @@ def test_child_process_crash_restarts_once(tmp_path):
 
 def test_refuse_duplicate_gateway(tmp_path):
     assert supervise(tmp_path / "config.yaml", None, lambda: True) == 1
+
+
+def test_logon_task_parks_after_crash_budget(tmp_path, monkeypatch):
+    from hermes_cli import frange
+
+    monkeypatch.setenv("FRANGE_RECOVERY", "1")
+    monkeypatch.setattr(frange, "get_hermes_home", lambda: tmp_path)
+    (tmp_path / "config.yaml").write_text("model: valid")
+    starts = []
+
+    def launch(command, env):
+        assert "FRANGE_RECOVERY" not in env
+        starts.append(command)
+        return Gateway(1, 0)
+
+    monkeypatch.setattr(frange.subprocess, "Popen", launch)
+    monkeypatch.setattr(frange, "supervise", lambda path, start: supervise(path, start, lambda: False, lambda _: None))
+    assert frange.run_logon_task() == 78
+    assert len(starts) == 5
+
+
+def test_newer_edit_and_invalid_snapshot_are_preserved(tmp_path):
+    from hermes_cli.frange import restore
+
+    config = tmp_path / "config.yaml"
+    healthy = tmp_path / "healthy.yaml"
+    config.write_bytes(b"model: newer")
+    healthy.write_bytes(b"model: previous")
+    assert not restore(config, healthy, b"model: failed")
+    healthy.write_bytes(b"model: [")
+    assert not restore(config, healthy, config.read_bytes())
+    assert config.read_bytes() == b"model: newer"
