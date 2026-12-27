@@ -18,8 +18,9 @@ def gateway():
             self.wfile.write(b'{"gateway":true,"service":"hermes-native-frange"}')
 
     with HTTPServer(("127.0.0.1", 8788), Health) as server:
-        server.timeout = 2
-        for _ in range(25):
+        server.timeout = 0.25
+        deadline = time.monotonic() + 70
+        while time.monotonic() < deadline:
             server.handle_request()
             if Path(os.environ["HERMES_HOME"], "backups/frange/healthy.yaml").exists():
                 os._exit(9)
