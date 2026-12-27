@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-import yaml
+import hermes_yaml as yaml
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
@@ -138,13 +138,17 @@ def _clean_note(val: Any) -> Any:
 
 
 def _read_yaml(path: Path) -> dict[str, Any]:
-    if not path.is_file():
-        return {}
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except Exception:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
         return {}
+    # Never turn a malformed existing config into an empty settings update.
+    data = yaml.safe_load(text)
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError("Expected a settings mapping")
+    return data
 
 
 def _is_seatable(root_cfg: dict[str, Any], profile: str) -> bool:
@@ -251,17 +255,23 @@ def register_core_routes(app_routes: list, *, runner: Any, cache: SwrCache, hub:
             live_task = (
                 asyncio.sleep(0, result=None)
                 if cursor
-                else dispatch_rpc("session.list", {"limit": 200})
+                else dispatch_rpc("session.list", {"limit": 200, "picker": True})
             )
             stored, live = await asyncio.gather(stored_task, live_task, return_exceptions=True)
             if isinstance(stored, Exception):
                 raise stored
             sessions = list((stored or {}).get("sessions") or [])
             if isinstance(live, dict):
-                seen = {s.get("id") for s in sessions}
+                by_id = {s["id"]: s for s in sessions if s.get("id")}
                 ql = query.lower() if query else None
                 for s in live.get("sessions") or []:
-                    if s.get("id") in seen:
+                    existing = by_id.get(s.get("id"))
+                    if existing is not None:
+                        if s.get("running") is not None:
+                            existing["running"] = s["running"]
+                        existing["last_active_at"] = max(
+                            existing.get("last_active_at") or 0, s.get("last_active_at") or 0
+                        )
                         continue
                     if ql and ql not in f"{s.get('title') or ''} {s.get('preview') or ''}".lower():
                         continue
@@ -285,7 +295,9 @@ def register_core_routes(app_routes: list, *, runner: Any, cache: SwrCache, hub:
                 if row.get("message_count") == 0 and not row.get("running") and not row.get("title") and not row.get("preview"):
                     continue
                 cleaned.append(row)
-            return {"sessions": cleaned, "next_cursor": (stored or {}).get("next_cursor")}
+            # Tell clients they can skip their legacy follow-up session.list RPC.
+            return {"sessions": cleaned, "next_cursor": (stored or {}).get("next_cursor"),
+                    "livePicker": isinstance(live, dict) and isinstance(live.get("sessions"), list)}
 
         try:
             payload = (
@@ -408,11 +420,14 @@ def register_core_routes(app_routes: list, *, runner: Any, cache: SwrCache, hub:
             check_context_setting(body)
 
             def _write_bot() -> None:
+                cfg_path = home / "config.yaml"
+                cfg = _read_yaml(cfg_path)
+                update_rooms = isinstance(body.get("seatable"), bool) and profile != "default"
+                if update_rooms:
+                    _read_yaml(_hermes_root() / "config.yaml")
                 home.mkdir(parents=True, exist_ok=True)
                 if isinstance(body.get("soul"), str):
                     _atomic_write(home / "SOUL.md", body["soul"])
-                cfg_path = home / "config.yaml"
-                cfg = _read_yaml(cfg_path)
                 model = cfg.get("model") if isinstance(cfg.get("model"), dict) else {}
                 if isinstance(body.get("provider"), str) and body["provider"].strip():
                     prov = body["provider"].strip()
@@ -437,7 +452,7 @@ def register_core_routes(app_routes: list, *, runner: Any, cache: SwrCache, hub:
                 if "contextLength" in body:
                     _write_context_setting(cfg.setdefault("model", model), check_context_setting(body))
                 _atomic_write(cfg_path, yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True, width=1000))
-                if isinstance(body.get("seatable"), bool) and profile != "default":
+                if update_rooms:
                     _set_seatable(_hermes_root(), profile, body["seatable"])
 
             await asyncio.to_thread(_write_bot)
@@ -469,6 +484,8 @@ def register_core_routes(app_routes: list, *, runner: Any, cache: SwrCache, hub:
             context_tokens = check_context_setting(body)
 
             def _create_sync() -> None:
+                if seatable:
+                    _read_yaml(_hermes_root() / "config.yaml")
                 home.mkdir(parents=True, exist_ok=True)
                 _atomic_write(home / "SOUL.md", soul + "\n")
                 cfg = {

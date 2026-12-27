@@ -23,6 +23,7 @@ from .routes_media import register_media_path, rewrite_agent_media
 from .state import (
     RpcError,
     dispatch_rpc,
+    ensure_authority_connection,
     ensure_subscribed,
     friendly_error_message,
     get_fences,
@@ -430,14 +431,14 @@ def _clean_user_message(text: str) -> str:
     body = "\n".join(out_lines).strip()
     media_block = "\n".join(media_lines).strip()
     if media_block:
-        return f"{body}\n{media_block}".strip() if body else media_block
+        return f"{body}\n\n{media_block}".strip() if body else media_block
     return body
 
 
-def to_agui_messages(rows: list[dict[str, Any]], session_id: str, *, lazy_tools: bool = False) -> list[dict[str, Any]]:
+def to_agui_messages(rows: list[dict[str, Any]], session_id: str, *, lazy_tools: bool = False, initial_widget_id: str | None = None) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     cached_tools: dict[str, str] = {}
-    last_widget_id: str | None = None
+    last_widget_id = initial_widget_id
 
     for idx, row in enumerate(rows):
         if not isinstance(row, dict):
@@ -548,24 +549,76 @@ def to_agui_messages(rows: list[dict[str, Any]], session_id: str, *, lazy_tools:
     return out
 
 
+def _paged_row(row):
+    row = dict(row)
+    if row.get("row_id") is None:
+        row["row_id"] = str(uuid.uuid4())
+    if row.get("role") == "tool":
+        # Provider call IDs may repeat across turns. Keep lazy results distinct
+        # and reuse the same cache key when a page is read again.
+        key = json.dumps([row.get("tool_call_id"), row.get("text"), row.get("content")])
+        row["tool_call_id"] = f"history-{uuid.uuid5(uuid.NAMESPACE_URL, key)}"
+    return row
+
+
+async def _history_page(session_id, profile, limit, cursor=None, *, inline_images=True):
+    params = {"session_id": session_id, "order": "latest", "limit": limit, "inline_images": inline_images}
+    if cursor:
+        params["cursor"] = cursor
+    page = await dispatch_rpc("session.transcript", params, profile=profile)
+    rows = page["rows"]
+    next_cursor = page.get("next_cursor")
+    for index in reversed(range(len(rows))):
+        if rows[index].get("row_kind") == "compaction":
+            rows = rows[index + 1:]
+            next_cursor = None
+            break
+    return rows, next_cursor, bool(page.get("reset"))
+
+
+async def _preceding_widget(session_id, profile, rows, cursor):
+    # Only a directive before the first turn boundary can need earlier context.
+    for row in rows:
+        if row.get("display_kind") == "hidden":
+            continue
+        if row.get("role") == "user":
+            return None
+        if row.get("role") == "assistant" and "::widget" in (row.get("text") or row.get("content") or ""):
+            break
+    else:
+        return None
+
+    # Match the legacy 300-row lookback without returning extra messages.
+    for _ in range(3):
+        if not cursor:
+            break
+        older, cursor, reset = await _history_page(session_id, profile, 100, cursor, inline_images=False)
+        if reset:
+            break
+        for row in reversed(older):
+            if row.get("display_kind") == "hidden":
+                continue
+            if row.get("role") == "user":
+                return None
+            if row.get("role") == "tool" and (row.get("name") or row.get("tool_name")) == "widget":
+                widget_id = extract_widget_id(row.get("text") or row.get("content") or "")
+                if widget_id:
+                    return widget_id
+    return None
+
+
 async def _fetch_history_rows(session_id: str, *, profile: str | None = None, max_rows: int = 300) -> list[dict[str, Any]]:
     pages: list[list[dict[str, Any]]] = []
     cursor: str | None = None
     total = 0
     for _ in range(4):
-        params: dict[str, Any] = {"session_id": session_id, "order": "latest", "limit": 200, "inline_images": True}
-        if cursor:
-            params["cursor"] = cursor
-        page = await dispatch_rpc("session.transcript", params, profile=profile)
-        rows = page.get("rows") if isinstance(page, dict) and isinstance(page.get("rows"), list) else []
-        cut = -1
-        for i, r in enumerate(rows):
-            if isinstance(r, dict) and r.get("row_kind") == "compaction":
-                cut = i
-        pages.append(rows[cut + 1:] if cut != -1 else rows)
+        rows, cursor, reset = await _history_page(session_id, profile, min(200, max_rows - total), cursor)
+        if reset:
+            pages.clear()
+            total = 0
+        pages.append(rows)
         total += len(rows)
-        cursor = page.get("next_cursor") if isinstance(page, dict) else None
-        if cut != -1 or not cursor or total >= max_rows:
+        if not cursor or total >= max_rows:
             break
     pages.reverse()
     flat: list[dict[str, Any]] = []
@@ -595,6 +648,8 @@ async def _adopt_resumed(
     profile: str | None = None,
     status_only: bool = False,
     lazy_tools: bool = False,
+    history_limit: int | None = None,
+    history_cursor: str | None = None,
 ) -> dict[str, Any]:
     from .state import enable_live_reasoning_if_unset
     sid = str(resumed.get("session_id") or thread_id)
@@ -623,8 +678,19 @@ async def _adopt_resumed(
     except Exception:
         pass
 
-    rows = [] if status_only else await _fetch_history_rows(sid, profile=profile)
-    messages = to_agui_messages(rows, sid, lazy_tools=lazy_tools)
+    initial_widget_id = None
+    paging = {}
+    if status_only:
+        rows = []
+    elif history_limit:
+        rows, cursor, reset = await _history_page(sid, profile, history_limit, history_cursor)
+        initial_widget_id = await _preceding_widget(sid, profile, rows, cursor)
+        paging = {"historyCursor": cursor, "historyReset": reset}
+        # Tool rows without a stored ID must not collide across pages.
+        rows = [_paged_row(row) for row in rows]
+    else:
+        rows = await _fetch_history_rows(sid, profile=profile)
+    messages = to_agui_messages(rows, sid, lazy_tools=lazy_tools, initial_widget_id=initial_widget_id)
     info = dict(resumed.get("info") or {}) if isinstance(resumed.get("info"), dict) else {}
     has_fusion = bool(rec.get("fusion"))
     info.update({
@@ -637,6 +703,8 @@ async def _adopt_resumed(
         "sessionId": sid,
         "messages": messages,
         "running": bool(resumed.get("running")) or pending_subagents,
+        **paging,
+        "prompts": resumed.get("prompts") or [],
         "info": info,
     }
 
@@ -656,12 +724,42 @@ def register_thread_routes(app_routes: list, *, cache: SwrCache, hub: FrangePush
             if rec.get("agent"):
                 return JSONResponse(external_agents.open(sid, status_only=status_only))
             profile = rec.get("profile")
+            admission = body.get("admissionId")
+            if status_only and admission:
+                session_id = rec.get("sessionId") or sid
+                receipt = await dispatch_rpc("prompt.receipt", {
+                    "session_id": session_id, "admission_id": admission,
+                }, profile=profile)
+                if (receipt.get("admission_id") != admission
+                        or receipt.get("status") not in ("queued", "started", "terminal")):
+                    return JSONResponse({"error": "Turn status unavailable"}, status_code=503)
+                result = {"threadId": sid, "sessionId": session_id, "messages": [],
+                          "running": receipt["status"] != "terminal", "admissionId": admission}
+                # The receipt already established ownership. Only show controls
+                # for the exact execution, never a later turn in this session.
+                generation = receipt.get("execution_generation")
+                if receipt["status"] == "started" and isinstance(generation, int):
+                    conn, _ = ensure_authority_connection()
+                    if conn is not None:
+                        if profile and profile != "default":
+                            conn = conn._sibling_for(profile) or conn
+                        live = conn.authority.sessions.get(session_id)
+                        if live is not None:
+                            result["prompts"] = live.controls.waiting_prompts(generation)
+                return JSONResponse(result)
+            limit = body.get("historyLimit")
+            cursor = body.get("historyCursor")
+            if limit is not None and (type(limit) is not int or not 1 <= limit <= 200):
+                return JSONResponse({"error": "historyLimit must be 1 to 200"}, status_code=400)
+            if cursor is not None and (not limit or not isinstance(cursor, str) or not cursor):
+                return JSONResponse({"error": "Invalid history cursor"}, status_code=400)
             resumed = await dispatch_rpc(
                 "session.resume",
                 {"session_id": rec.get("sessionId") or sid, "omit_messages": True},
                 profile=profile,
             )
-            payload = await _adopt_resumed(sid, resumed, profile=profile, status_only=status_only, lazy_tools=lazy_tools)
+            payload = await _adopt_resumed(sid, resumed, profile=profile, status_only=status_only,
+                                           lazy_tools=lazy_tools, history_limit=limit, history_cursor=cursor)
             return JSONResponse(payload)
         except Exception as exc:
             return JSONResponse({"error": friendly_error_message(exc)}, status_code=502)

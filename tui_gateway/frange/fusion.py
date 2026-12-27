@@ -10,7 +10,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-import yaml
+import hermes_yaml as yaml
 
 _DECISIONS_URL = "https://openrouter.ai/api/alpha/decisions"
 _MODEL = "perplexity/pplx-decider-v1.3:free"
