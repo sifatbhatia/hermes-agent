@@ -123,6 +123,9 @@ def live(home):
     def launch():
         if abort.is_set():
             raise RuntimeError("Probe aborted")
+        if children:
+            assert config.read_bytes() == healthy.read_bytes()
+            print("PASS: restored exact snapshot before launching replacement")
         child = subprocess.Popen([sys.executable, "-m", "hermes_cli.main", "gateway", "run"], env=env)
         children.append(child)
         return child
@@ -146,18 +149,20 @@ def live(home):
         wait_for(lambda: len(children) == 1 and healthy.exists() and frange.ready(),
                  "healthy snapshot from the first gateway")
         initial = children[0]
-        config.write_text("frange: [")
         initial.kill()
+        initial.wait(timeout=10)
+        config.write_text("frange: [")
         wait_for(lambda: len(children) == 2 and frange.ready(), "restarted gateway")
         assert initial.returncode != 0
-        assert config.read_bytes() == healthy.read_bytes()
+        settings = frange.read_config_doc(config)
+        assert settings["frange"]["host"] == "127.0.0.1"
+        assert settings["gateway"]["multiplex_profiles"] is False
         rejected, = home.glob("backups/frange/rejected-*.yaml")
         assert rejected.read_text() == "frange: ["
         print("PASS: actual gateway crash, healthy settings restored and new gateway ready")
         replacement = children[1]
-        if sys.platform == "win32":
-            assert write_planned_stop_marker(replacement.pid)
-        else:
+        assert write_planned_stop_marker(replacement.pid)
+        if sys.platform != "win32":
             replacement.terminate()
         assert result.get(timeout=40) == 0
         assert len(children) == 2 and replacement.returncode == 0
