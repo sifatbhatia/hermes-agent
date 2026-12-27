@@ -32,11 +32,15 @@ def test_turn_admission_and_recovery(tmp_path, monkeypatch):
             return SimpleNamespace(admission_id="a")
 
     store = SimpleNamespace(admissions=SimpleNamespace(find=find))
-    def snapshot(sid, generation):
-        assert (sid, generation) == ("s", 9)
-        return [{"kind": "approval", "prompt_id": "p", "execution_generation": generation}]
+    from threading import RLock
+    from gateway.session_pending_controls import PendingControls
 
-    sessions = {"s": SimpleNamespace(controls=SimpleNamespace(snapshot=snapshot))}
+    controls = PendingControls(SimpleNamespace(lock=RLock()))
+    for generation, prompt_id in [(9, "p"), (10, "next")]:
+        controls.pending[prompt_id] = (None, {"kind": "approval", "prompt_id": prompt_id,
+                                              "execution_generation": generation})
+        controls.remote_responders[prompt_id] = lambda *_: None
+    sessions = {"s": SimpleNamespace(controls=controls)}
     conn = SimpleNamespace(authority=SimpleNamespace(persistence=store, sessions=sessions), actor=SimpleNamespace(subject="owner"))
     monkeypatch.setattr(routes_threads, "ensure_authority_connection", lambda: (conn, transport))
     monkeypatch.setattr(agui, "ensure_authority_connection", lambda: (conn, transport))
@@ -73,7 +77,8 @@ def test_turn_admission_and_recovery(tmp_path, monkeypatch):
             "sessionId": "t", "statusOnly": True, "admissionId": "a",
         }).json()
         assert status["running"] and status["admissionId"] == "a"
-        assert status["prompts"][0]["prompt_id"] == "p"
+        assert [p["prompt_id"] for p in status["prompts"]] == ["p"]
+        assert controls.waiting_prompts(10)[0]["prompt_id"] == "next"
 
 
 def test_recent_sessions_merge_live_picker_once(tmp_path, monkeypatch):

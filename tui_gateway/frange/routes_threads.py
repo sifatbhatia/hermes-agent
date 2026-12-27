@@ -679,7 +679,7 @@ def register_thread_routes(app_routes: list, *, cache: SwrCache, hub: FrangePush
                             conn = conn._sibling_for(profile) or conn
                         live = conn.authority.sessions.get(session_id)
                         if live is not None:
-                            result["prompts"] = list(live.controls.snapshot(session_id, generation))
+                            result["prompts"] = live.controls.waiting_prompts(generation)
                 return JSONResponse(result)
             resumed = await dispatch_rpc(
                 "session.resume",

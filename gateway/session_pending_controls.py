@@ -51,22 +51,28 @@ class PendingControls:
             self.pending[entry.clarify_id] = (entry, prompt)
             self.events.publish(session_id, prompt, event_type="clarify.request")
 
+    def _active(self, prompt_id, route, prompt):
+        if prompt_id in self.remote_responders:
+            return True
+        if prompt['kind'] == 'clarify':
+            return not route.event.is_set()
+        return any(p['request_id'] == prompt_id for p in list_gateway_approvals(route))
+
     def waiting_kinds(self):
-        """Kinds of the prompts still parked on the user, without pruning or publishing (the
-        teammate-wait strip polls this from another bot's chat; ``snapshot`` stays the viewer's)."""
         with self.events.lock:
             return sorted({prompt['kind'] for prompt_id, (route, prompt) in self.pending.items()
-                           if prompt_id in self.remote_responders or (
-                               not route.event.is_set() if prompt['kind'] == 'clarify' else
-                               any(p['request_id'] == prompt_id for p in list_gateway_approvals(route)))})
+                           if self._active(prompt_id, route, prompt)})
+
+    def waiting_prompts(self, generation):
+        """Read a possibly stale receipt without pruning another generation's controls."""
+        with self.events.lock:
+            return [deepcopy(prompt) for prompt_id, (route, prompt) in self.pending.items()
+                    if prompt['execution_generation'] == generation and self._active(prompt_id, route, prompt)]
 
     def snapshot(self, session_id, generation):
         with self.events.lock:
             for prompt_id, (route, prompt) in list(self.pending.items()):
-                active = (prompt_id in self.remote_responders or
-                          (not route.event.is_set() if prompt['kind'] == 'clarify' else
-                           any(p['request_id'] == prompt_id for p in list_gateway_approvals(route))))
-                if prompt['execution_generation'] != generation or not active:
+                if prompt['execution_generation'] != generation or not self._active(prompt_id, route, prompt):
                     del self.pending[prompt_id]
                     self.remote_responders.pop(prompt_id, None)
                     self.events.publish(session_id, {'prompt_id': prompt_id,
