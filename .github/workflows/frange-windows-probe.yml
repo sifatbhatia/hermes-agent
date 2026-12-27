@@ -1,0 +1,38 @@
+name: Frange Windows recovery probe
+on:
+  push:
+    branches: [devin/1798340600-windows-frange-smoke]
+permissions:
+  contents: read
+jobs:
+  recovery:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - run: python -m pip install ruamel.yaml==0.18.16
+      - name: Probe supervisor with a local gateway process
+        run: python -u frange_windows_probe.py supervisor
+      - name: Register and start a disposable logon task
+        if: always()
+        run: python -u frange_windows_probe.py task
+  focused:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-pm
+        with:
+          extras: '["messaging"]'
+          test-environment: 'true'
+          cache: 'false'
+          cache-python: 'false'
+      - shell: bash
+        run: bash scripts/run_tests.sh tests/hermes_cli/test_frange.py tests/hermes_cli/test_gateway_windows.py
