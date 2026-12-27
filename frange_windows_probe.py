@@ -104,7 +104,8 @@ def task(home):
 
 def live(home):
     """Crash and drain a real, unpaired gateway in a disposable profile."""
-    from gateway.status import write_planned_stop_marker
+    import psutil
+    from gateway.status import live_gateway_pid_for_home, write_planned_stop_marker
     from hermes_cli import frange
 
     config = home / "config.yaml"
@@ -118,7 +119,8 @@ def live(home):
     env.update(HERMES_HOME=str(home), HERMES_RUNTIME_DIR=str(home / "runtime"),
                HERMES_COMPANION_DIR=str(home / "companion"), HOME=str(home),
                USERPROFILE=str(home), HERMES_SUPERVISED_CHILD="1",
-               HERMES_GATEWAY_DETACHED="1", PYTHONIOENCODING="utf-8")
+               HERMES_GATEWAY_DETACHED="1", PYTHONIOENCODING="utf-8",
+               HERMES_DISABLE_LAZY_INSTALLS="1")
 
     def launch():
         if abort.is_set():
@@ -149,11 +151,15 @@ def live(home):
         wait_for(lambda: len(children) == 1 and healthy.exists() and frange.ready(),
                  "healthy snapshot from the first gateway")
         initial = children[0]
-        initial.kill()
+        gateway_pid = live_gateway_pid_for_home(home)
+        assert gateway_pid
+        print("First gateway matches launcher PID:", gateway_pid == initial.pid)
+        psutil.Process(gateway_pid).kill()
         initial.wait(timeout=10)
         config.write_text("frange: [")
         wait_for(lambda: len(children) == 2 and frange.ready(), "restarted gateway")
         assert initial.returncode != 0
+        assert config.read_bytes() == healthy.read_bytes()
         settings = frange.read_config_doc(config)
         assert settings["frange"]["host"] == "127.0.0.1"
         assert settings["gateway"]["multiplex_profiles"] is False
@@ -161,7 +167,10 @@ def live(home):
         assert rejected.read_text() == "frange: ["
         print("PASS: actual gateway crash, healthy settings restored and new gateway ready")
         replacement = children[1]
-        assert write_planned_stop_marker(replacement.pid)
+        current_pid = live_gateway_pid_for_home(home)
+        assert current_pid and current_pid != gateway_pid
+        print("Replacement matches launcher PID:", current_pid == replacement.pid)
+        assert write_planned_stop_marker(current_pid)
         if sys.platform != "win32":
             replacement.terminate()
         assert result.get(timeout=40) == 0
