@@ -423,3 +423,21 @@ def test_clean_user_message_dedupes_double_stored_attachments(tmp_path: Path, mo
     text = f"what are these?\n\n[User attached image: upload_x.png] (saved at {img_a})\n\n[Image attached at: {img_b}]"
     out = routes_threads._clean_user_message(text)
     assert out.count("frange-media:") == 1, out
+
+
+def test_paged_history_stops_at_compaction_and_keeps_tool_results(monkeypatch):
+    from tui_gateway.frange import routes_threads as threads
+
+    async def dispatch(method, params, profile):
+        assert method == "session.transcript"
+        assert params["limit"] == 60 and params["order"] == "latest"
+        if params.get("cursor") == "older":
+            return {"rows": [{"row_kind": "compaction"}, {"role": "user", "text": "old"}], "next_cursor": "past"}
+        return {"rows": [{"role": "tool", "tool_call_id": "call", "text": "result"}], "next_cursor": "older"}
+
+    monkeypatch.setattr(threads, "dispatch_rpc", dispatch)
+    rows, cursor, _ = asyncio.run(threads._history_page("s", None, 60))
+    call, result = threads.to_agui_messages(rows, "s")
+    assert result["toolCallId"] == call["toolCalls"][0]["id"] == "call"
+    older, cursor, _ = asyncio.run(threads._history_page("s", None, 60, cursor))
+    assert cursor is None and older == [{"role": "user", "text": "old"}]
