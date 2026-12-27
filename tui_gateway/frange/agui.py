@@ -36,6 +36,7 @@ from .routes_threads import (
 from .state import (
     RpcError,
     dispatch_rpc,
+    ensure_authority_connection,
     ensure_subscribed,
     friendly_error_message,
     get_registry,
@@ -740,7 +741,8 @@ def register_agui_routes(app_routes: list, *, cache: SwrCache, hub: FrangePushHu
 
         async def _stream() -> AsyncIterator[str]:
             started = time.perf_counter()
-            yield _sse({"type": "RUN_STARTED", "threadId": thread_id, "runId": run_id, "timestamp": _now_ms()})
+            submission_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"interfrange/{thread_id}/{run_id}"))
+            fusion_event = None
 
             reg = get_registry()
             rec = await ensure_thread_record(thread_id)
@@ -751,6 +753,27 @@ def register_agui_routes(app_routes: list, *, cache: SwrCache, hub: FrangePushHu
 
             # Guarantee AuthorityConnection holds an active fanout subscription before submit/mutate.
             await ensure_subscribed(session_id, profile=profile)
+
+            # A retry may have missed both the original acknowledgment and earlier
+            # deltas. Recover from history before routing or consuming uploads again.
+            conn, _ = ensure_authority_connection()
+            prior = None
+            if conn is not None:
+                if profile and profile != "default":
+                    conn = conn._sibling_for(profile) or conn
+                prior = await asyncio.to_thread(
+                    conn.authority.persistence.admissions.find,
+                    principal_id=conn.actor.subject, session_id=session_id, request_id=submission_id,
+                )
+            if prior is not None:
+                replay = await dispatch_rpc("prompt.receipt", {
+                    "session_id": session_id, "admission_id": prior.admission_id,
+                }, profile=profile)
+                if replay.get("admission_id") != prior.admission_id:
+                    raise RuntimeError("Hermes did not confirm prompt admission")
+                yield _sse({"type": "RUN_STARTED", "threadId": thread_id, "runId": run_id,
+                            "admissionId": prior.admission_id, "timestamp": _now_ms()})
+                return
 
             # Optional Fusion routing before submit (works on default + all 16 bots!)
             fusion_cfg = rec.get("fusion") if isinstance(rec.get("fusion"), dict) else None
@@ -776,7 +799,7 @@ def register_agui_routes(app_routes: list, *, cache: SwrCache, hub: FrangePushHu
                 decision = await decide_fusion_route(last_user_content, ctx_rows, resolve_fusion_key())
                 selected = fusion_cfg[decision["route"]]
                 await mutate_session(session_id, "model", selected, profile=profile)
-                yield _sse({
+                fusion_event = _sse({
                     "type": "CUSTOM",
                     "name": "hermes.fusion.route",
                     "value": {**decision, **selected},
@@ -797,10 +820,6 @@ def register_agui_routes(app_routes: list, *, cache: SwrCache, hub: FrangePushHu
             if stale_note:
                 note = f"{_SURFACE_NOTE}{_BOT_DM_NOTE}" if (profile and profile != "default") else _SURFACE_NOTE
                 prompt_text = f"{prompt_text}\n\n{note}"
-                rec["told"] = True
-                rec["toldVersion"] = _SURFACE_NOTE_VERSION
-                rec["toldAt"] = now_ms
-                reg.put(rec)
 
             # Subscribe to in-process host-scoped event bus BEFORE submitting so zero events are lost.
             loop = asyncio.get_running_loop()
@@ -825,7 +844,7 @@ def register_agui_routes(app_routes: list, *, cache: SwrCache, hub: FrangePushHu
                 async def _submit() -> dict[str, Any]:
                     return await dispatch_rpc(
                         "prompt.submit",
-                        {"session_id": session_id, "text": prompt_text, "submission_id": str(uuid.uuid4())},
+                        {"session_id": session_id, "text": prompt_text, "submission_id": submission_id},
                         profile=profile,
                     )
 
@@ -842,6 +861,20 @@ def register_agui_routes(app_routes: list, *, cache: SwrCache, hub: FrangePushHu
                         raise
 
                 admission_id = str((receipt or {}).get("admission_id") or "")
+                if not admission_id:
+                    raise RuntimeError("Hermes did not confirm prompt admission")
+                if stale_note:
+                    rec["told"] = True
+                    rec["toldVersion"] = _SURFACE_NOTE_VERSION
+                    rec["toldAt"] = now_ms
+                    reg.put(rec)
+                yield _sse({"type": "RUN_STARTED", "threadId": thread_id, "runId": run_id,
+                            "admissionId": admission_id, "timestamp": _now_ms()})
+                if fusion_event:
+                    yield fusion_event
+                if receipt.get("status") == "terminal":
+                    # A replay has no future frames. EOF triggers history recovery.
+                    return
                 translator = AguiTurnTranslator(session_id, admission_id)
 
                 # Emit any already-open HITL requests for this session

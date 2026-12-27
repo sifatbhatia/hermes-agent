@@ -56,7 +56,8 @@ def test_fanout_keeps_frange_transport_attached_across_many_frames() -> None:
         off()
 
 
-def test_translator_streams_reasoning_tools_steps_browser_subagents_and_text_from_jsonrpc_envelope(tmp_path) -> None:
+def test_translator_streams_reasoning_tools_steps_browser_subagents_and_text_from_jsonrpc_envelope(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
     snap = tmp_path / "shot.jpg"
     snap.write_bytes(b"JPEG")
     tr = AguiTurnTranslator("sess-1", "adm-1", base_id="b1")
@@ -313,6 +314,5 @@ def test_kanban_and_provider_routes_reject_path_traversal() -> None:
     assert r_prov.status_code == 400
     r_fb = client.get("/api/providers/fallback?profile=../../secret", headers=hdr)
     assert r_fb.status_code == 400
-
 
 
