@@ -23,6 +23,7 @@ from .routes_media import register_media_path, rewrite_agent_media
 from .state import (
     RpcError,
     dispatch_rpc,
+    ensure_authority_connection,
     ensure_subscribed,
     friendly_error_message,
     get_fences,
@@ -637,6 +638,7 @@ async def _adopt_resumed(
         "sessionId": sid,
         "messages": messages,
         "running": bool(resumed.get("running")) or pending_subagents,
+        "prompts": resumed.get("prompts") or [],
         "info": info,
     }
 
@@ -665,8 +667,20 @@ def register_thread_routes(app_routes: list, *, cache: SwrCache, hub: FrangePush
                 if (receipt.get("admission_id") != admission
                         or receipt.get("status") not in ("queued", "started", "terminal")):
                     return JSONResponse({"error": "Turn status unavailable"}, status_code=503)
-                return JSONResponse({"threadId": sid, "sessionId": session_id, "messages": [],
-                                     "running": receipt["status"] != "terminal", "admissionId": admission})
+                result = {"threadId": sid, "sessionId": session_id, "messages": [],
+                          "running": receipt["status"] != "terminal", "admissionId": admission}
+                # The receipt already established ownership. Only show controls
+                # for the exact execution, never a later turn in this session.
+                generation = receipt.get("execution_generation")
+                if receipt["status"] == "started" and isinstance(generation, int):
+                    conn, _ = ensure_authority_connection()
+                    if conn is not None:
+                        if profile and profile != "default":
+                            conn = conn._sibling_for(profile) or conn
+                        live = conn.authority.sessions.get(session_id)
+                        if live is not None:
+                            result["prompts"] = list(live.controls.snapshot(session_id, generation))
+                return JSONResponse(result)
             resumed = await dispatch_rpc(
                 "session.resume",
                 {"session_id": rec.get("sessionId") or sid, "omit_messages": True},

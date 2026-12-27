@@ -32,7 +32,13 @@ def test_turn_admission_and_recovery(tmp_path, monkeypatch):
             return SimpleNamespace(admission_id="a")
 
     store = SimpleNamespace(admissions=SimpleNamespace(find=find))
-    conn = SimpleNamespace(authority=SimpleNamespace(persistence=store), actor=SimpleNamespace(subject="owner"))
+    def snapshot(sid, generation):
+        assert (sid, generation) == ("s", 9)
+        return [{"kind": "approval", "prompt_id": "p", "execution_generation": generation}]
+
+    sessions = {"s": SimpleNamespace(controls=SimpleNamespace(snapshot=snapshot))}
+    conn = SimpleNamespace(authority=SimpleNamespace(persistence=store, sessions=sessions), actor=SimpleNamespace(subject="owner"))
+    monkeypatch.setattr(routes_threads, "ensure_authority_connection", lambda: (conn, transport))
     monkeypatch.setattr(agui, "ensure_authority_connection", lambda: (conn, transport))
 
     async def subscribe(*args, **kwargs):
@@ -46,7 +52,7 @@ def test_turn_admission_and_recovery(tmp_path, monkeypatch):
                 raise RuntimeError("rejected")
             return {"admission_id": "a", "status": "terminal"}
         assert method == "prompt.receipt" and params["admission_id"] == "a"
-        return {"admission_id": "a", "status": "started"}
+        return {"admission_id": "a", "status": "started", "execution_generation": 9}
 
     monkeypatch.setattr(agui, "ensure_subscribed", subscribe)
     monkeypatch.setattr(agui, "dispatch_rpc", dispatch)
@@ -67,6 +73,7 @@ def test_turn_admission_and_recovery(tmp_path, monkeypatch):
             "sessionId": "t", "statusOnly": True, "admissionId": "a",
         }).json()
         assert status["running"] and status["admissionId"] == "a"
+        assert status["prompts"][0]["prompt_id"] == "p"
 
 
 def test_recent_sessions_merge_live_picker_once(tmp_path, monkeypatch):
