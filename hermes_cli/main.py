@@ -508,6 +508,13 @@ if __name__ == "__main__" and getattr(sys.modules.get("__main__"), "__file__", N
     # override on the stripped argv, and `--profile default` would fall to the sticky profile.
     sys.modules.setdefault("hermes_cli.main", sys.modules["__main__"])
 _apply_profile_override()
+# Opt in on the Windows logon task before loading a potentially broken configuration.
+if (__name__ == "__main__" and sys.platform == "win32" and sys.argv[1:] == ["gateway", "run"]
+        and os.environ.get("HERMES_SUPERVISED_CHILD") == "1"
+        and os.environ.get("HERMES_GATEWAY_DETACHED") == "1"
+        and os.environ.get("FRANGE_RECOVERY") == "1"):
+    from hermes_cli.frange import run_logon_task
+    raise SystemExit(run_logon_task())
 if sys.argv[1:3] == ["gateway", "service-status"]:  # read-only probe: answer before any home writes
     from hermes_cli.gateway_runtime_cli import answer_service_status_early
     answer_service_status_early(sys.argv[1:])
