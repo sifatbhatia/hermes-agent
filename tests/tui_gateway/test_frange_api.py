@@ -453,3 +453,19 @@ def test_paged_tool_results_survive_repeated_provider_ids(monkeypatch):
         call, result = threads.to_agui_messages([row], "s", lazy_tools=True)
         assert result["toolCallId"] == call["toolCalls"][0]["id"]
     assert list(cache.values()) == ["new" * 400, "old" * 400]
+
+
+def test_paged_widget_uses_prior_tool_only_in_same_turn(monkeypatch):
+    from tui_gateway.frange import routes_threads as threads
+
+    older = [{"role": "tool", "name": "widget", "text": "w_test123456"}]
+
+    async def dispatch(method, params, profile):
+        assert params["cursor"] == "older" and not params["inline_images"]
+        return {"rows": older}
+
+    monkeypatch.setattr(threads, "dispatch_rpc", dispatch)
+    rows = [{"role": "assistant", "text": "::widget"}]
+    assert asyncio.run(threads._preceding_widget("s", None, rows, "older")) == "w_test123456"
+    older.append({"role": "user", "text": "next turn"})
+    assert asyncio.run(threads._preceding_widget("s", None, rows, "older")) is None
